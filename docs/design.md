@@ -576,6 +576,8 @@ A `Program` holds:
 - `globals`: a (name, type, slot) list in first-use order;
 - `functions`: (name, params, ret);
 - `code`: a `Vec<Instr>`;
+- `ops`: the code as it runs, made from `code` the first time it runs, never
+  stored (section 6.2);
 - `result`: the result type;
 - `memory`: `Memory { stack, heap, constants, globals }` in words;
 - `layout`: the environment's fingerprint (section 7).
@@ -876,7 +878,7 @@ The `Instr` enum in `program.rs`:
 | `Field { at, ty }` | pop a record reference, push its field at offset `at` |
 | `Index(entry)`, `Get(entry)` | list indexing: an error, or an option, when out of range |
 | `List { len, entry }` | move the top `len` entries from the stack into a new heap block |
-| `Record(ty)` | move the top `record_words` words, its fields in name order, into a new heap block, and push its reference |
+| `Record(ty)` | move the top `record_len` words, its fields in name order, into a new heap block, and push its reference |
 | `Min(n)`, `Max(n)`, `Clamp` | `Int` folds. `Clamp` errors when low > high |
 | `UnwrapOr(opt)`, `Unwrap(opt)`, `IsSome(opt)`, `IsNone(opt)` | options, tagged or niche, decided by `opt`'s type |
 | `Some(opt)`, `None(opt)` | make an option of type `opt`: `Some` puts a present tag below its value when `opt` is tagged and is a no-op in a niche; `None` pushes an absent tag and zeros, or `Word::NONE` |
@@ -892,6 +894,39 @@ and the verifier has checked it against the stack model. The machine still
 bounds-checks every memory access (`get`, `put`, `inside`). A failed check is
 a `Fault`, meaning "a program evalite did not make", which compiled or
 verified programs never cause.
+
+**Ops** (`op.rs`). A program runs as `Program::ops()`, not as `code` itself.
+They are made from the verified code the first time the program runs, in a
+`OnceLock`, and never stored: `to_bytes` writes `code`, so the stored format
+does not change. Making them in `verify` instead cost `from_bytes` 5–12%,
+for programs that may never run. There is one op per instruction, at
+the same index. Most ops are the instruction itself (`Op::Instr`). The rest
+have their type's width worked out, or fuse a short run of instructions that
+holds no jump:
+
+| Op | Runs | Steps |
+|---|---|---|
+| `AddGlobal(at)` | `Global` of a one-word value, `Add` | 2 |
+| `GlobalUnwrapOr { at, default }` | `Global` of an `Option<Int>`, `Int(default)`, `UnwrapOr`, reading the tag and value in the store | 3 |
+| `FieldUnwrapOr { at, default }` | `Field` of an `Option<Int>`, `Int(default)`, `UnwrapOr` | 3 |
+| `UnwrapOrInt(default)` | `Int(default)`, `UnwrapOr` of an `Option<Int>` | 2 |
+
+A fused op runs the instructions from its own index, then moves past them.
+The instructions after its first keep their own ops, so a jump that lands
+between them runs them as it would. A fused op charges and checks the stack
+its instructions would one by one (`Run::room`), so `Outcome::memory` and
+the stack faults are unchanged. An error names the instruction that failed:
+an overflow in `AddGlobal`'s `Add` is at its second instruction (`Run::failed`).
+`fused_ops_run_as_their_instructions` checks this. It runs 2 000 random
+programs both fused and one instruction at a time, at many fuels, with the
+store set and unset, and requires the same value, steps, memory, or error
+and labels. Fusing cuts the dispatches of a sheet's typical formula about in
+half: `stage/long` 2.36 → 1.06 µs, `sheet/evaluate` 10.1 → 6.0 µs (perf pass
+B, page `perf-pass-b`).
+
+`step`, the general instruction, is called from one place in the run loop,
+so it is inlined there. A second call site (a fused op's fallback) made it a
+call and cost `stage/deep` +42%.
 
 ### 6.3 Fuel
 
@@ -916,6 +951,14 @@ run past its fuel stops without doing the work: without it, a store value
 of up to 2^32 words could be read by a single step (a 500k-entry map passed
 200 times took seconds on 599 steps). `Globals::get` reads with
 `Fuel::UNLIMITED`, as it is bounded by the value the host set.
+An `Int` or a `Bool` is read straight from its word, without the work
+list. Those two `Vec`s were about half of a small program's run
+(`stage/pool` 54 → 31 ns, with the ops).
+
+A fused op (section 6.2) takes the steps of all the instructions it runs at
+once. When fewer are left, its first instruction runs alone as
+`Op::Instr` would, so a run out of fuel stops at the same instruction with
+the same error.
 
 A record `Value` holds its fields as a `Vec` sorted by name, each name
 once (`value::Record`), found by binary search. A read builds it from the
@@ -961,6 +1004,10 @@ size, which the host supplies, and by the store's limit.
   `Message` each, with an optional `Location::Instr(pc)`.
   - The `.context(...)` pattern adds frames, such as "while running
     instruction 2" and "while running the program".
+    On the run path (the loop, `Machine::load`, reading the result and host
+    calls), frames are added only on error (`Run::failed`, `map_err`):
+    a message passed to `.context` is dropped on success too, and that
+    drop on every load cost `sheet/evaluate` 18%.
   - Messages hold plain ids (globals, functions, `TypeId`s). Names are
     resolved only when the error is shown, through the `Names` trait:
     a `Program` for run errors.

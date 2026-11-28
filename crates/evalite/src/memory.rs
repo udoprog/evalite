@@ -112,6 +112,12 @@ impl Fuel {
         self.fuel.saturating_sub(self.left)
     }
 
+    /// Whether `steps` steps are left.
+    #[inline]
+    pub(crate) fn has(&self, steps: usize) -> bool {
+        count(steps) <= self.left
+    }
+
     /// Take `steps` steps, or fail with nothing taken when fewer are left.
     #[inline]
     pub(crate) fn spend(&mut self, steps: usize) -> Result<(), RunError> {
@@ -629,6 +635,13 @@ pub(crate) fn read(
     ty: TypeId,
     fuel: &mut Fuel,
 ) -> Result<Value, RunError> {
+    // Most values read are a word, which needs no work list.
+    match types.get(ty) {
+        Some(TypeNode::Int) => return Ok(Value::int(get(words, Some(at))?.as_int())),
+        Some(TypeNode::Bool) => return Ok(Value::bool(get(words, Some(at))?.as_bool()?)),
+        _ => {}
+    }
+
     let mut steps = vec![Read::Visit(at, ty)];
     let mut out = Vec::<Value>::new();
 

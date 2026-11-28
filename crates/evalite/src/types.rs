@@ -880,13 +880,6 @@ impl Types {
             .unwrap_or(0)
     }
 
-    /// The words the fields of a record take.
-    pub(crate) fn record_words(&self, fields: &[FieldNode]) -> usize {
-        fields
-            .iter()
-            .fold(0usize, |n, f| n.saturating_add(self.width(f.ty)))
-    }
-
     fn depth(&self, id: TypeId) -> usize {
         self.entry(id).map_or(usize::MAX, |e| e.depth)
     }

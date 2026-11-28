@@ -11,6 +11,7 @@ use std::cmp::Ordering;
 use crate::globals::Globals;
 use crate::memory::{self, Fuel, Words, WordsMut, count, fault};
 use crate::message::{Context, Fault, Key, Location, MAX_KEY_SHOWN, Message, Op, Root, RunError};
+use crate::op;
 use crate::program::{Constant, HostFunction, Instr, Program, Scalar};
 use crate::types::{TypeId, TypeNode, Types};
 use crate::value::Value;
@@ -321,8 +322,10 @@ impl Machine {
             self.words = vec![Word::int(0); len].into_boxed_slice();
         }
 
+        // Built only on error: a message dropped on every load shows in a
+        // sheet's profile.
         self.load_checked(program, globals, end)
-            .context(Message::LoadingProgram)
+            .map_err(|e| e.context(Message::LoadingProgram))
     }
 
     fn load_checked<'a>(
@@ -368,6 +371,7 @@ impl Machine {
             sp: 0,
             peak_len: base,
             peak_sp: 0,
+            failed: 0,
         };
 
         run.load_constants()?;
@@ -411,6 +415,8 @@ pub struct Run<'a> {
     sp: usize,
     peak_len: usize,
     peak_sp: usize,
+    /// Which instruction of the op that failed failed, from its first.
+    failed: usize,
 }
 
 impl<'a> Run<'a> {
@@ -434,23 +440,38 @@ impl<'a> Run<'a> {
     /// [`source`](std::error::Error::source).
     pub fn run_with(mut self, host: &mut dyn Host) -> Result<Outcome, RunError> {
         let program = self.program;
-        let code = program.code.as_slice();
+        let ops = program.ops();
         let mut pc = 0usize;
 
-        while let Some(instr) = code.get(pc) {
-            let at = u32::try_from(pc).unwrap_or(u32::MAX);
+        while let Some(op) = ops.get(pc) {
+            let instr = match *op {
+                op::Op::Instr(instr) => instr,
+                op => match self.fused(op, pc) {
+                    Ok(Some(next)) => {
+                        pc = next;
+                        continue;
+                    }
+                    // Too few steps are left to run them together: the
+                    // first runs alone, so the run stops where it would.
+                    Ok(None) => match program.code.get(pc) {
+                        Some(instr) => *instr,
+                        None => return Err(self.failed(fault(Fault::CodeTooLong), pc)),
+                    },
+                    Err(error) => return Err(self.failed(error, pc)),
+                },
+            };
 
-            pc = self
-                .spend(1)
-                .and_then(|()| self.step(*instr, pc, host))
-                .with_context(|| Message::Instruction { pc: at })
-                .at(Location::Instr(at))
-                // Built only on error: a message dropped every step is a
-                // fifth of the run loop.
-                .with_context(|| Message::Running)?;
+            // The one place an instruction runs as it is, so `step` is
+            // inlined here.
+            match self.spend(1).and_then(|()| self.step(instr, pc, host)) {
+                Ok(next) => pc = next,
+                Err(error) => return Err(self.failed(error, pc)),
+            }
         }
 
-        let value = self.result().context(Message::ReadingResult)?;
+        let value = self
+            .result()
+            .map_err(|e| e.context(Message::ReadingResult))?;
 
         Ok(Outcome {
             value,
@@ -521,6 +542,145 @@ impl<'a> Run<'a> {
         Ok(Word::reference(at, size(len)?)?)
     }
 
+    /// The error of a run stopped by `error` in the op at `pc`, at the
+    /// instruction of it that failed.
+    #[cold]
+    #[inline(never)]
+    fn failed(&mut self, error: RunError, pc: usize) -> RunError {
+        let at = pc.saturating_add(std::mem::take(&mut self.failed));
+        let at = u32::try_from(at).unwrap_or(u32::MAX);
+
+        error
+            .context(Message::Instruction { pc: at })
+            .at(Location::Instr(at))
+            .context(Message::Running)
+    }
+
+    /// Run the op at `pc` that is not a single instruction as it is,
+    /// giving the next pc. It takes a step per instruction it runs, all
+    /// at once, and the stack each would, or gives `None` with nothing
+    /// done when fewer steps are left than it runs. An error in a later
+    /// instruction than its first says which in `failed`.
+    fn fused(&mut self, op: op::Op, pc: usize) -> Result<Option<usize>, RunError> {
+        let steps = op.steps();
+
+        if matches!(op, op::Op::Instr(_)) || !self.fuel.has(steps) {
+            return Ok(None);
+        }
+
+        self.spend(steps)?;
+
+        let word = match op {
+            op::Op::Instr(_) => return Ok(None),
+            op::Op::AddGlobal(at) => {
+                self.room(1)?;
+                let b = self.global(at)?.as_int();
+                let a = self.pop_int()?;
+
+                let Some(sum) = a.checked_add(b) else {
+                    self.failed = 1;
+                    return Err(overflow(Op::Add, a, b));
+                };
+
+                Word::int(sum)
+            }
+            op::Op::GlobalUnwrapOr { at, default } => {
+                self.room(3)?;
+                let at = self.global_at(at)?;
+                let [tag, value] = self
+                    .store
+                    .get(at..)
+                    .and_then(|words| words.first_chunk())
+                    .copied()
+                    .ok_or_else(|| fault(Fault::OutsideMemory))?;
+
+                if tag.as_bool()? {
+                    value
+                } else {
+                    Word::int(default)
+                }
+            }
+            op::Op::FieldUnwrapOr { at, default } => {
+                let (start, len) = self.pop()?.as_reference()?;
+                let at = size(at)?;
+
+                if at.checked_add(2).is_none_or(|end| end > len) {
+                    return Err(fault(Fault::FieldPastRecord));
+                }
+
+                let from = start
+                    .checked_add(at)
+                    .ok_or_else(|| fault(Fault::OutsideMemory))?;
+                let then = from.checked_add(1);
+
+                // An option is all in the store or all in the machine.
+                if then.is_none_or(|then| (from < self.base) != (then < self.base)) {
+                    return Err(fault(Fault::OutsideMemory));
+                }
+
+                self.room(3)?;
+
+                if self.get(Some(from))?.as_bool()? {
+                    self.get(then)?
+                } else {
+                    Word::int(default)
+                }
+            }
+            op::Op::UnwrapOrInt(default) => {
+                self.room(1)?;
+                let value = self.pop()?;
+
+                if self.pop()?.as_bool()? {
+                    value
+                } else {
+                    Word::int(default)
+                }
+            }
+        };
+
+        self.push(word)?;
+
+        Ok(Some(
+            pc.checked_add(steps)
+                .ok_or_else(|| fault(Fault::CodeTooLong))?,
+        ))
+    }
+
+    /// Check the stack has room for `n` more words, and count it as used,
+    /// as the instructions an op runs together would one by one.
+    fn room(&mut self, n: usize) -> Result<(), RunError> {
+        let top = self
+            .sp
+            .checked_add(n)
+            .filter(|top| *top <= self.stack_cap)
+            .ok_or_else(|| fault(Fault::UndeclaredStack))?;
+        self.peak_sp = self.peak_sp.max(top);
+        Ok(())
+    }
+
+    /// The slot at word `at`, which must be set.
+    #[inline]
+    fn global_at(&self, at: u32) -> Result<usize, RunError> {
+        let at = size(at)?;
+
+        if !self.set.get(at).copied().unwrap_or(false) {
+            return Err(self.unset(at));
+        }
+
+        Ok(at)
+    }
+
+    /// The one-word value in the slot at word `at`, which must be set.
+    #[inline]
+    fn global(&self, at: u32) -> Result<Word, RunError> {
+        let at = self.global_at(at)?;
+
+        self.store
+            .get(at)
+            .copied()
+            .ok_or_else(|| fault(Fault::OutsideMemory))
+    }
+
     /// Run one instruction at `pc`, giving the next.
     fn step(&mut self, instr: Instr, pc: usize, host: &mut dyn Host) -> Result<usize, RunError> {
         let next = pc.checked_add(1).ok_or_else(|| fault(Fault::CodeTooLong))?;
@@ -530,26 +690,15 @@ impl<'a> Run<'a> {
             Instr::Int(n) => Word::int(n),
             Instr::Bool(b) => Word::bool(b),
             Instr::Const(c) => self.constant(c)?,
-            Instr::Global { at, ty } => {
-                let at = size(at)?;
-
-                if !self.set.get(at).copied().unwrap_or(false) {
-                    return Err(self.unset(at));
+            Instr::Global { at, ty } => match types.width(ty) {
+                // Most values are a word, read straight from the store.
+                1 => self.global(at)?,
+                width => {
+                    let at = self.global_at(at)?;
+                    self.push_from(at, width)?;
+                    return Ok(next);
                 }
-
-                match types.width(ty) {
-                    // Most values are a word, read straight from the store.
-                    1 => self
-                        .store
-                        .get(at)
-                        .copied()
-                        .ok_or_else(|| fault(Fault::OutsideMemory))?,
-                    width => {
-                        self.push_from(at, width)?;
-                        return Ok(next);
-                    }
-                }
-            }
+            },
             Instr::Neg => {
                 let a = self.pop_int()?;
                 Word::int(a.checked_neg().ok_or_else(|| overflow(Op::Neg, a, 0))?)
@@ -744,7 +893,7 @@ impl<'a> Run<'a> {
                 // Its fields are above each other on the stack in name
                 // order, as they lie in the record.
                 self.spend(fields.len())?;
-                let words = types.record_words(fields);
+                let words = types.record_len(record);
                 let top = self
                     .sp
                     .checked_sub(words)
@@ -996,10 +1145,10 @@ impl<'a> Run<'a> {
 
         let value = self
             .call_host(function, host)
-            .context(Message::CallingHost { function: f })?;
+            .map_err(|e| e.context(Message::CallingHost { function: f }))?;
 
         self.returned(f, function, &value)
-            .context(Message::ReadingHostResult { function: f })
+            .map_err(|e| e.context(Message::ReadingHostResult { function: f }))
     }
 
     /// Call `function` with its arguments from the stack, spending a step

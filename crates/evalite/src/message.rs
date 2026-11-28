@@ -1247,13 +1247,6 @@ impl From<Invalid> for StoreError {
 pub(crate) trait Context<T> {
     /// Add `message` as the next frame out.
     fn context(self, message: Message) -> Result<T, RunError>;
-
-    /// Add the message `f` gives as the next frame out, building it only
-    /// on error.
-    fn with_context(self, f: impl FnOnce() -> Message) -> Result<T, RunError>;
-
-    /// Set where the outermost frame so far is about.
-    fn at(self, location: Location) -> Result<T, RunError>;
 }
 
 impl<T, E> Context<T> for Result<T, E>
@@ -1265,22 +1258,6 @@ where
         match self {
             Ok(value) => Ok(value),
             Err(error) => Err(error.into().context(message)),
-        }
-    }
-
-    #[inline]
-    fn with_context(self, f: impl FnOnce() -> Message) -> Result<T, RunError> {
-        match self {
-            Ok(value) => Ok(value),
-            Err(error) => Err(error.into().context(f())),
-        }
-    }
-
-    #[inline]
-    fn at(self, location: Location) -> Result<T, RunError> {
-        match self {
-            Ok(value) => Ok(value),
-            Err(error) => Err(error.into().at(location)),
         }
     }
 }

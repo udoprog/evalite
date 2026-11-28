@@ -773,6 +773,7 @@ mod literal;
 mod memory;
 mod message;
 mod methods;
+mod op;
 mod parser;
 mod program;
 mod references;

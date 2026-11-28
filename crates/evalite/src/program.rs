@@ -6,6 +6,7 @@ use musli::{Decode, Encode};
 
 use crate::Type;
 use crate::message::{Invalid, Message, StoreError};
+use crate::op::Op;
 use crate::types::{FxBuildHasher, TypeId, TypeNode, Types, is_value_name};
 
 /// The version of the stored form [`Program::to_bytes`] writes.
@@ -271,6 +272,8 @@ pub struct Program {
     pub(crate) globals: Vec<Global>,
     pub(crate) functions: Vec<HostFunction>,
     pub(crate) code: Vec<Instr>,
+    /// The code as it runs, made from `code` the first time it runs.
+    pub(crate) ops: OnceLock<Vec<Op>>,
     pub(crate) result: TypeId,
     pub(crate) memory: Memory,
     /// The type of each global, built the first time they are listed, not
@@ -381,6 +384,12 @@ impl Program {
                 (f.name.as_str(), params, next())
             })
             .collect()
+    }
+
+    /// The code as it runs (section 6.2 of the design).
+    pub(crate) fn ops(&self) -> &[Op] {
+        self.ops
+            .get_or_init(|| crate::op::ops(&self.types, &self.code))
     }
 
     pub(crate) fn type_of(&self, id: TypeId) -> Type {
@@ -597,6 +606,7 @@ impl Program {
             constants,
             globals,
             functions,
+            ops: OnceLock::new(),
             code,
             result,
             global_types: OnceLock::new(),
@@ -869,7 +879,7 @@ impl Verifier<'_> {
                             .map_err(|_| fail(Invalid::RecordFieldsMissing))?;
                     }
 
-                    heap = heap.saturating_add(self.types.record_words(fields));
+                    heap = heap.saturating_add(self.types.record_len(record));
                     record
                 }
                 Instr::Min(n) | Instr::Max(n) => {

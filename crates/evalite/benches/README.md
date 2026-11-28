@@ -71,6 +71,12 @@ sheet's values plus a `catalog` map of 10 000 entries, in one store set
 once, and 400 small formulas over it, each reading two or three values, a
 quarter of them one entry of the catalog.
 
+`string/*` reads strings of 12, 256 and 4 096 bytes back: `read/N` loads
+and runs a program whose value is one in the store, and `copy/N` and
+`utf8/N` time the two halves of reading it on their own, as
+`memory::string` does them: the words copied out into bytes, and the
+bytes checked as UTF-8.
+
 `update/*` changes single entries of a 100 000-entry map in a store, 1 000
 updates an iteration: `set_at` a field of an entry, `insert_existing` a
 whole entry by a key the map has, and `insert_remove` a new key inserted

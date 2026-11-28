@@ -551,6 +551,72 @@ fn characterize(c: &mut Criterion) {
     group.finish();
 }
 
+/// The lengths, in bytes, of the strings `string/*` reads back.
+const STRINGS: [usize; 3] = [12, 256, 4096];
+
+/// Reading a string back from a run: `read` loads and runs a program whose
+/// value is a string in the store, and `copy` and `utf8` time the two
+/// parts of reading it on their own, as `memory::string` does them: the
+/// words copied out into bytes, and the bytes checked as UTF-8.
+fn strings(c: &mut Criterion) {
+    let mut env = Environment::new();
+    let text = |len: usize| "evalite ".chars().cycle().take(len).collect::<String>();
+
+    for len in STRINGS {
+        env.value(&format!("s{len}"), Type::string()).unwrap();
+    }
+
+    let mut globals = Globals::new(&env);
+
+    for len in STRINGS {
+        globals
+            .set(&format!("s{len}"), &Value::string(text(len)))
+            .unwrap();
+    }
+
+    let mut group = c.benchmark_group("string");
+    let mut machine = Machine::new(Limits::new());
+
+    for len in STRINGS {
+        let prepared = prepare(&format!("s{len}"), &env, &globals);
+
+        group.bench_with_input(BenchmarkId::new("read", len), &prepared, |b, p| {
+            b.iter(|| evaluate(&mut machine, &globals, black_box(p)))
+        });
+
+        let words: Vec<[u8; 8]> = text(len)
+            .as_bytes()
+            .chunks(8)
+            .map(|c| {
+                let mut word = [0; 8];
+                word[..c.len()].copy_from_slice(c);
+                word
+            })
+            .collect();
+
+        group.bench_with_input(BenchmarkId::new("copy", len), &words, |b, words| {
+            b.iter(|| {
+                let mut bytes = Vec::with_capacity(len);
+
+                for word in black_box(words) {
+                    bytes.extend_from_slice(word);
+                }
+
+                bytes.truncate(len);
+                bytes
+            })
+        });
+
+        let bytes = text(len).into_bytes();
+
+        group.bench_with_input(BenchmarkId::new("utf8", len), &bytes, |b, bytes| {
+            b.iter(|| std::str::from_utf8(black_box(bytes)).is_ok())
+        });
+    }
+
+    group.finish();
+}
+
 /// How many entries the map `update/*` changes has.
 const ENTRIES: i64 = 100_000;
 
@@ -916,6 +982,7 @@ criterion_group!(
     read,
     whole_sheet,
     characterize,
+    strings,
     update,
     editing,
     scale,

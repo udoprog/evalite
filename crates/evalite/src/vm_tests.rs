@@ -1634,6 +1634,7 @@ fn faulty_programs() {
         constants: Vec::new(),
         globals: Vec::new(),
         functions: Vec::new(),
+        ops: std::sync::OnceLock::new(),
         code,
         result: int,
         memory: Memory {
@@ -2985,4 +2986,73 @@ fn repeated_parameters_run() {
             .unwrap_or_else(|e| panic!("{source:?}: {e}"));
         assert_eq!(outcome.value(), &expected, "{source:?}");
     }
+}
+
+/// The ops a program runs as are the instructions it is: run fused and
+/// run one instruction at a time, a program gives the same value, steps
+/// and memory, or the same error at the same instruction, whatever fuel
+/// it has.
+#[test]
+fn fused_ops_run_as_their_instructions() {
+    use crate::op::Op;
+
+    let mut rng = Rng(0xf05e_d0b5);
+    let env = env();
+    let mut fused = 0;
+
+    let run = |program: &Program, globals: &Globals, fuel: u64| {
+        let mut machine = Machine::new(Limits::new().memory(1 << 12).fuel(fuel));
+        let run = machine.load(program, globals).unwrap();
+        run.run_with(&mut host).map_err(|e| {
+            let at = e.labels(program, None).map(|l| l.message().to_string());
+            (format!("{e:#}"), at.collect::<Vec<_>>())
+        })
+    };
+
+    let sources = [
+        "wits + bonus.unwrap_or(3)",
+        "specialties.brawl.unwrap_or(-1) + wits",
+        "[bonus, label(1)][1].unwrap_or(2)",
+        "9223372036854775807 + wits",
+        "wits + wits + wits",
+    ];
+
+    let generated = (0..2_000).map(|_| {
+        let ty = rng.pick(&["Int", "Bool", "Option<Int>", "List<Int>"]);
+        let budget = rng.below(40);
+        generate(&mut rng, ty, budget)
+    });
+
+    for source in sources.into_iter().map(str::to_owned).chain(generated) {
+        let program = compile_with(&source, &env, &Options::new().max_depth(10_000)).unwrap();
+        let mut plain = program.clone();
+        plain.ops = std::sync::OnceLock::from(
+            program
+                .code
+                .iter()
+                .copied()
+                .map(Op::Instr)
+                .collect::<Vec<_>>(),
+        );
+
+        if program.ops() == plain.ops() {
+            continue;
+        }
+
+        fused += 1;
+        let globals = store(&env, &program, &[]);
+        let empty = Globals::new(&env);
+
+        for fuel in (0..12).chain([u64::MAX]) {
+            for globals in [&globals, &empty] {
+                assert_eq!(
+                    run(&program, globals, fuel),
+                    run(&plain, globals, fuel),
+                    "{source:?} with {fuel} fuel"
+                );
+            }
+        }
+    }
+
+    assert!(fused > 200, "only {fused} programs had fused ops");
 }
