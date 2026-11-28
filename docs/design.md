@@ -671,12 +671,12 @@ last, which keeps the stored encoding of the older variants.
     used globals via `Types::copy_from`, caching `env -> program` ids across
     globals in one compile.
 - **Hashing.** Keys an untrusted writer chooses freely, names above all,
-  are hashed with keyed SipHash (`RandomState`); only integer keys use the
-  fast hasher.
+  are hashed with keyed SipHash (`RandomState`) or sorted; only integer keys
+  use the fast hasher.
   - `FxHasher` (rotate, xor, multiply by `0x517cc1b727220a95`), exposed as
     `FxBuildHasher` seeded from the table's random seed, serves ids, slots
     and tags: list, option and map nodes in `heads`, the verifier's
-    `Model::ids`, `global_ids` and `sorted`, and the compiler's
+    `Model::ids` and `sorted`, and the compiler's
     `global_types` and `declared`. It hashes a byte string's length first
     and packs its tail zero-padded, so leading NULs count.
   - It is not safe for chosen strings, whatever the seed: the multiplier is
@@ -685,8 +685,12 @@ last, which keeps the stored encoding of the older variants.
     round, where the next word can cancel them (in a name, `'0'`→`'p'` at
     byte `8j+7` with `'a'`→`'i'` or `'y'` at byte `8j+8`). So records in
     `heads` are hashed, names and field ids together, with SipHash keyed per
-    table, and the verifier's global `names` and function `signatures` and
-    the compiler's `strings` and `function_ids` use std's `RandomState`.
+    table, and the compiler's `strings` and `function_ids` use std's
+    `RandomState`. The verifier finds a repeated global name or function
+    signature by sorting them (`first_repeat`), O(n log n) comparisons
+    however they are chosen and no hashing for the few a program has, and
+    looks a `Global`'s slot up by binary search in the globals sorted by
+    slot, which the overlap check sorts anyway.
   - The seed and keys make hashes differ between tables and processes. They
     are never stored and never used for identity outside one table. The
     layout fingerprint (section 7) is a separate, fixed FNV-1a hash.

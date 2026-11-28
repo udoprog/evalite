@@ -497,16 +497,13 @@ impl Program {
             constant_words = constant_words.saturating_add(constant.words());
         }
 
-        // Names are chosen by the writer of the bytes, so they are hashed
-        // with SipHash, not the fast hasher (see `FxHasher`).
-        let mut names = HashSet::with_capacity(globals.len());
         // Each global's slot, where it ends and which it is.
         let mut slots = Vec::with_capacity(globals.len());
 
         for (at, global) in globals.iter().enumerate() {
             let at_global = |e: StoreError| e.context(Message::AtGlobal { at: count(at) });
 
-            if !is_value_name(&global.name) || !names.insert(global.name.as_str()) {
+            if !is_value_name(&global.name) {
                 return Err(at_global(Invalid::BadGlobal.into()));
             }
 
@@ -516,6 +513,15 @@ impl Program {
                 .and_then(|slot| slot.checked_add(types.width(global.ty)));
             let end = end.ok_or_else(|| at_global(Invalid::TooMuchToCount.into()))?;
             slots.push((global.slot, words(end).map_err(at_global)?, at));
+        }
+
+        // Each name once. The writer of the bytes chooses them, so they are
+        // sorted, which takes O(n log n) comparisons however they are
+        // chosen, not hashed.
+        if let Some(at) = first_repeat(globals.iter().map(|g| g.name.as_str())) {
+            return Err(
+                StoreError::from(Invalid::BadGlobal).context(Message::AtGlobal { at: count(at) })
+            );
         }
 
         // No two globals may share a word, or writing one would change
@@ -531,14 +537,10 @@ impl Program {
             }
         }
 
-        let mut signatures = HashSet::new();
-
         for (at, function) in functions.iter().enumerate() {
             let at_function = |e: StoreError| e.context(Message::AtFunction { at: count(at) });
 
-            if !is_value_name(&function.name)
-                || !signatures.insert((function.name.as_str(), function.params.as_slice()))
-            {
+            if !is_value_name(&function.name) {
                 return Err(at_function(Invalid::BadFunction.into()));
             }
 
@@ -547,13 +549,21 @@ impl Program {
             }
         }
 
+        let signatures = functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.params.as_slice()));
+
+        if let Some(at) = first_repeat(signatures) {
+            return Err(StoreError::from(Invalid::BadFunction)
+                .context(Message::AtFunction { at: count(at) }));
+        }
+
         verifier.known(result)?;
 
-        let mut global_ids = HashMap::with_capacity_and_hasher(globals.len(), types.hasher());
-
-        for global in &globals {
-            global_ids.insert(global.slot, global.ty);
-        }
+        // The type of the global at each slot, sorted by slot, stably, so the
+        // last declared of any at one slot is last.
+        let mut global_ids = globals.iter().map(|g| (g.slot, g.ty)).collect::<Vec<_>>();
+        global_ids.sort_by_key(|(slot, _)| *slot);
 
         let memory = verifier.code(&code, &global_ids, &functions, result)?;
 
@@ -596,6 +606,26 @@ impl Program {
     }
 }
 
+/// The index of the latest of `items` equal to an earlier one, if any,
+/// found by sorting.
+fn first_repeat<T: Ord>(items: impl Iterator<Item = T>) -> Option<usize> {
+    let mut sorted = items.enumerate().map(|(at, t)| (t, at)).collect::<Vec<_>>();
+
+    if sorted.len() < 2 {
+        return None;
+    }
+
+    sorted.sort_unstable();
+
+    sorted
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [(a, _), (b, at)] if a == b => Some(*at),
+            _ => None,
+        })
+        .min()
+}
+
 /// Each function's parameter types, then its return type, in order.
 fn function_types(functions: &[HostFunction]) -> impl Iterator<Item = TypeId> + '_ {
     functions
@@ -611,6 +641,14 @@ fn words(n: usize) -> Result<u32, StoreError> {
 /// decode, as a message holds it.
 fn count(at: usize) -> u32 {
     u32::try_from(at).unwrap_or(u32::MAX)
+}
+
+/// The type of the global at `slot` in `globals`, sorted by slot: the last
+/// of those there.
+fn global_at(globals: &[(u32, TypeId)], slot: u32) -> Option<TypeId> {
+    let end = globals.partition_point(|(at, _)| *at <= slot);
+    let (at, ty) = globals.get(end.checked_sub(1)?)?;
+    (*at == slot).then_some(*ty)
 }
 
 struct Verifier<'a> {
@@ -665,7 +703,7 @@ impl Verifier<'_> {
     fn code(
         &self,
         code: &[Instr],
-        globals: &HashMap<u32, TypeId, FxBuildHasher>,
+        globals: &[(u32, TypeId)],
         functions: &[HostFunction],
         result: TypeId,
     ) -> Result<Memory, StoreError> {
@@ -705,7 +743,7 @@ impl Verifier<'_> {
                     *index(&self.constant_types, c).ok_or_else(|| fail(Invalid::NoSuchConstant))?
                 }
                 Instr::Global { at, ty } => {
-                    if globals.get(&at) != Some(&ty) {
+                    if global_at(globals, at) != Some(ty) {
                         return Err(fail(Invalid::NoSuchGlobal));
                     }
 

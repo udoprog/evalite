@@ -140,11 +140,11 @@ impl<'a> Lexer<'a> {
         };
 
         let token = match c {
-            c if c.is_whitespace() => (Syntax::Whitespace, prefix(rest, char::is_whitespace)),
+            c if c.is_whitespace() => (Syntax::Whitespace, whitespace(rest)),
             '0' if matches!(chars.clone().next(), Some('x' | 'X')) => {
                 // `0x` and the hexadecimal digits after it.
                 let digits = rest.get(2..).unwrap_or_default();
-                let len = prefix(digits, |c| c.is_ascii_hexdigit());
+                let len = ascii_prefix(digits, |b| b.is_ascii_hexdigit());
 
                 if len == 0 {
                     return Err((self.error(2, ErrorKind::HexWithoutDigits), Syntax::Invalid));
@@ -152,9 +152,12 @@ impl<'a> Lexer<'a> {
 
                 (Syntax::IntegerToken, len.saturating_add(2))
             }
-            '0'..='9' => (Syntax::IntegerToken, prefix(rest, |c| c.is_ascii_digit())),
+            '0'..='9' => (
+                Syntax::IntegerToken,
+                ascii_prefix(rest, |b| b.is_ascii_digit()),
+            ),
             'a'..='z' | 'A'..='Z' | '_' => {
-                let len = prefix(rest, |c| c.is_ascii_alphanumeric() || c == '_');
+                let len = ascii_prefix(rest, |b| b.is_ascii_alphanumeric() || b == b'_');
 
                 let kind = match rest.get(..len) {
                     Some("true") => Syntax::True,
@@ -251,6 +254,26 @@ fn prefix(s: &str, f: impl Fn(char) -> bool) -> usize {
     s.char_indices()
         .find(|(_, c)| !f(*c))
         .map_or(s.len(), |(at, _)| at)
+}
+
+/// The byte length of the longest prefix of `s` whose bytes match, for
+/// `f` that only accepts ASCII: it ends at a character boundary, since every
+/// byte before it is ASCII.
+fn ascii_prefix(s: &str, f: impl Fn(u8) -> bool) -> usize {
+    s.bytes().position(|b| !f(b)).unwrap_or(s.len())
+}
+
+/// The byte length of the whitespace `s` starts with, ASCII read a byte at
+/// a time.
+pub(crate) fn whitespace(s: &str) -> usize {
+    let ascii = ascii_prefix(s, |b| b.is_ascii() && char::from(b).is_whitespace());
+
+    match s.get(ascii..) {
+        Some(rest) if rest.bytes().next().is_some_and(|b| !b.is_ascii()) => {
+            ascii.saturating_add(prefix(rest, char::is_whitespace))
+        }
+        _ => ascii,
+    }
 }
 
 /// The value of an integer token's text, `negative` when a `-` is written

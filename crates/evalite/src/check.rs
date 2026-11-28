@@ -239,12 +239,12 @@ enum Work<'a> {
     /// After the argument of `Some(...)`.
     Some(N<'a>),
     /// After a unary operator's operand, whose code starts at `usize`.
-    Unary(N<'a>, usize),
-    Binary(N<'a>),
+    Unary(N<'a>, usize, Syntax),
+    Binary(N<'a>, Syntax),
     /// After `&&` or `||`'s left operand.
-    Logic(N<'a>),
+    Logic(N<'a>, Syntax),
     /// After `&&` or `||`'s right operand.
-    LogicExit(N<'a>),
+    LogicExit(N<'a>, Syntax),
     Paren(N<'a>),
     /// After a call's arguments, with the reference it starts, if
     /// references are recorded.
@@ -298,10 +298,10 @@ impl<'a> Work<'a> {
             | Work::Settle(node, _)
             | Work::Finish(node, _)
             | Work::Some(node)
-            | Work::Unary(node, _)
-            | Work::Binary(node)
-            | Work::Logic(node)
-            | Work::LogicExit(node)
+            | Work::Unary(node, ..)
+            | Work::Binary(node, _)
+            | Work::Logic(node, _)
+            | Work::LogicExit(node, _)
             | Work::Paren(node)
             | Work::Call(node, ..)
             | Work::Path(node, ..)
@@ -450,7 +450,7 @@ impl<'a> Compiler<'a> {
             .ok_or_else(|| internal("no Bool"))?;
 
         let bounded = source.len().min(crate::DEFAULT_MAX_LEN);
-        let est_ops = (bounded / 4).max(8);
+        let est_ops = (bounded / 4).saturating_add(16);
 
         Ok(Self {
             source,
@@ -692,18 +692,18 @@ impl<'a> Compiler<'a> {
                 Work::Settle(_, slot) => self.settle(slot),
                 Work::Finish(_, slot) => self.finish_slot(slot),
                 Work::Some(node) => self.some(node)?,
-                Work::Unary(node, start) => self.unary(node, start)?,
-                Work::Binary(node) => self.binary(node)?,
-                Work::Logic(node) => {
-                    let instr = match operator(node) {
-                        Some(Syntax::AndAnd) => Instr::And(0),
+                Work::Unary(node, start, op) => self.unary(node, start, op)?,
+                Work::Binary(node, op) => self.binary(node, op)?,
+                Work::Logic(_, op) => {
+                    let instr = match op {
+                        Syntax::AndAnd => Instr::And(0),
                         _ => Instr::Or(0),
                     };
 
                     self.jumps.push(self.code.len());
                     self.emit(instr);
                 }
-                Work::LogicExit(node) => self.logic(node)?,
+                Work::LogicExit(node, op) => self.logic(node, op)?,
                 Work::Paren(node) => {
                     let value = self
                         .values
@@ -792,32 +792,34 @@ impl<'a> Compiler<'a> {
                 work.push(Work::Enter(inner, inner_expect));
             }
             Syntax::Unary => {
-                let operand = parts.next().ok_or_else(|| internal("a lone operator"))?;
-                work.push(Work::Unary(node, self.code.len()));
+                let (Some(operand), Some(op), _) = operation(node) else {
+                    return Err(internal("a lone operator"));
+                };
+                work.push(Work::Unary(node, self.code.len(), op));
                 work.push(Work::Enter(operand, Expect::Nothing));
             }
             Syntax::Binary => {
-                let (Some(left), Some(right)) = (parts.next(), parts.next()) else {
+                let (Some(left), Some(op), Some(right)) = operation(node) else {
                     return Err(internal("a binary operator without two operands"));
                 };
 
                 let mut left_expect = Expect::Nothing;
 
-                if matches!(operator(node), Some(Syntax::AndAnd | Syntax::OrOr)) {
-                    work.push(Work::LogicExit(node));
+                if matches!(op, Syntax::AndAnd | Syntax::OrOr) {
+                    work.push(Work::LogicExit(node, op));
                     work.push(Work::Enter(right, Expect::Nothing));
-                    work.push(Work::Logic(node));
-                } else if matches!(operator(node), Some(Syntax::EqEq | Syntax::NotEq)) {
+                    work.push(Work::Logic(node, op));
+                } else if matches!(op, Syntax::EqEq | Syntax::NotEq) {
                     // Each operand is expected to be of the other's type.
                     let slot = self.sibling_slot();
-                    work.push(Work::Binary(node));
+                    work.push(Work::Binary(node, op));
                     work.push(Work::Finish(right, slot));
                     work.push(Work::Settle(right, slot));
                     work.push(Work::Enter(right, Expect::Sibling { slot, depth: 0 }));
                     work.push(Work::Settle(left, slot));
                     left_expect = Expect::Sibling { slot, depth: 0 };
                 } else {
-                    work.push(Work::Binary(node));
+                    work.push(Work::Binary(node, op));
                     work.push(Work::Enter(right, Expect::Nothing));
                 }
 
@@ -1333,8 +1335,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    fn unary(&mut self, node: N<'a>, start: usize) -> Result<(), Diagnostic> {
-        let op = operator(node).ok_or_else(|| internal("a unary without an operator"))?;
+    fn unary(&mut self, node: N<'a>, start: usize, op: Syntax) -> Result<(), Diagnostic> {
         let value = self.pop()?;
         let span = node.span();
 
@@ -1376,8 +1377,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn binary(&mut self, node: N<'a>) -> Result<(), Diagnostic> {
-        let op = operator(node).ok_or_else(|| internal("a binary without an operator"))?;
+    fn binary(&mut self, node: N<'a>, op: Syntax) -> Result<(), Diagnostic> {
         let right = self.pop()?;
         let left = self.pop()?;
         let span = node.span();
@@ -1429,8 +1429,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn logic(&mut self, node: N<'a>) -> Result<(), Diagnostic> {
-        let op = operator(node).ok_or_else(|| internal("a binary without an operator"))?;
+    fn logic(&mut self, node: N<'a>, op: Syntax) -> Result<(), Diagnostic> {
         let right = self.pop()?;
         let left = self.pop()?;
         let span = node.span();
@@ -1479,8 +1478,7 @@ impl<'a> Compiler<'a> {
         name: String,
         path: Option<u32>,
     ) -> Result<(), Diagnostic> {
-        let args = args_of(node);
-        let values = self.pop_n(args.len())?;
+        let values = self.pop_n(args(node).count())?;
         let found = values.iter().map(|v| v.ty).collect::<Vec<_>>();
         let span = node.span();
 
@@ -1521,6 +1519,7 @@ impl<'a> Compiler<'a> {
                     }
                 };
 
+                let args = args_of(node);
                 Err(self.described(mismatch, callee, &values, &args, node))
             }
             _ => Err(Diagnostic::new(
@@ -1604,8 +1603,7 @@ impl<'a> Compiler<'a> {
         associated: Associated,
         path: String,
     ) -> Result<(), Diagnostic> {
-        let args = args_of(node);
-        let values = self.pop_n(args.len())?;
+        let values = self.pop_n(args(node).count())?;
         let span = node.span();
 
         if self.any_error(&values) {
@@ -1625,6 +1623,7 @@ impl<'a> Compiler<'a> {
             Err(unfit) => {
                 let unfit = unfit.map(|t| t.1);
                 let callee = |_: &Self, _| Callee::Function(path);
+                let args = args_of(node);
                 return Err(self.mismatch(unfit, callee, &values, &args, node));
             }
         };
@@ -1637,7 +1636,7 @@ impl<'a> Compiler<'a> {
                 let receiver = values
                     .first()
                     .ok_or_else(|| internal("a method's path without a receiver"))?;
-                reference = self.continue_path(method, receiver.path, args.get(1).copied());
+                reference = self.continue_path(method, receiver.path, args(node).nth(1));
                 let held = match self.types.get(receiver.ty) {
                     Some(TypeNode::List(held) | TypeNode::Option(held)) => Some(*held),
                     _ => None,
@@ -1822,26 +1821,29 @@ impl<'a> Compiler<'a> {
 
         // Each argument is expected to be its parameter, with `T` as the
         // receiver binds it.
-        let args = args_of(node);
         let bound = method.bind(view).map(|t| t.map(|t| t.1));
-        let mut expects = Vec::with_capacity(args.len());
+        work.push(Work::MethodExit(node, method));
 
-        for n in 0..args.len() {
+        let first = work.len();
+
+        for (n, arg) in args(node).enumerate() {
             let ty = match (method.sig.param(n), bound) {
                 (Some(param), Some(t)) => self.resolve_shape(param, t, node.span()).ok().flatten(),
                 _ => None,
             };
-            expects.push(ty.map_or(Expect::Nothing, Expect::Type));
+            work.push(Work::Enter(arg, ty.map_or(Expect::Nothing, Expect::Type)));
         }
 
-        work.push(Work::MethodExit(node, method));
-        push_expected(work, &args, &expects);
+        // Entered first to last, so pushed last to first.
+        if let Some(entered) = work.get_mut(first..) {
+            entered.reverse();
+        }
+
         Ok(())
     }
 
     fn method_exit(&mut self, node: N<'a>, method: &MethodSig) -> Result<(), Diagnostic> {
-        let args = args_of(node);
-        let values = self.pop_n(args.len())?;
+        let values = self.pop_n(args(node).count())?;
         let receiver = self.pop()?;
         let span = node.span();
 
@@ -1866,6 +1868,7 @@ impl<'a> Compiler<'a> {
                     receiver: this.shown(receiver.ty, at),
                     name: method.name.to_owned(),
                 };
+                let args = args_of(node);
                 return Err(self.mismatch(unfit.map(|t| t.1), callee, &values, &args, node));
             }
         };
@@ -1882,7 +1885,7 @@ impl<'a> Compiler<'a> {
             ))
         })?;
         self.emit(instr);
-        let path = self.continue_path(method, receiver.path, args.first().copied());
+        let path = self.continue_path(method, receiver.path, args(node).next());
         self.push_path(ret, span, path);
         Ok(())
     }
@@ -2758,7 +2761,7 @@ fn is_expr(kind: Syntax) -> bool {
 }
 
 /// The expressions directly inside `node`.
-fn exprs<'a>(node: N<'a>) -> impl Iterator<Item = N<'a>> {
+fn exprs<'a>(node: N<'a>) -> impl DoubleEndedIterator<Item = N<'a>> {
     node.children().filter(|n| is_expr(n.value()))
 }
 
@@ -2767,6 +2770,28 @@ fn operator(node: N<'_>) -> Option<Syntax> {
     node.children()
         .map(|n| n.value())
         .find(|kind| crate::syntax::is_operator(*kind))
+}
+
+/// A unary node's operand and operator, or a binary node's operands and
+/// operator, found in one pass over its children.
+fn operation(node: N<'_>) -> (Option<N<'_>>, Option<Syntax>, Option<N<'_>>) {
+    let (mut first, mut op, mut second) = (None, None, None);
+
+    for child in node.children() {
+        let kind = child.value();
+
+        if is_expr(kind) {
+            if first.is_none() {
+                first = Some(child);
+            } else if second.is_none() {
+                second = Some(child);
+            }
+        } else if op.is_none() && crate::syntax::is_operator(kind) {
+            op = Some(kind);
+        }
+    }
+
+    (first, op, second)
 }
 
 /// The name of a method or field: the `Name` after its `.`.
@@ -2778,10 +2803,15 @@ fn name_of(node: N<'_>) -> Option<N<'_>> {
 
 /// The arguments of a call or method.
 fn args_of(node: N<'_>) -> Vec<N<'_>> {
+    args(node).collect()
+}
+
+/// The arguments of a call or method, without collecting them.
+fn args(node: N<'_>) -> impl Iterator<Item = N<'_>> {
     node.children()
         .find(|n| n.value() == Syntax::Args)
-        .map(|args| exprs(args).collect())
-        .unwrap_or_default()
+        .into_iter()
+        .flat_map(exprs)
 }
 
 fn push_args<'a>(work: &mut Vec<Work<'a>>, node: N<'a>) {
