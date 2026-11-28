@@ -4362,3 +4362,52 @@ fn expected_result_type_mismatches() {
     }
     assert!(compile_as("1", &deep).is_err());
 }
+
+/// A session reused across sources, failing ones among them, compiles each
+/// as a fresh `compile` does.
+#[test]
+fn session_matches_compile() {
+    let env = env();
+    let options = Options::new();
+    let mut session = Session::new();
+
+    let sources = [
+        "wits + dexterity * 2",
+        "wits.min(3) + Int::max(strength, 1, 2)",
+        "[wits, strength].len() + 1",
+        "wits + true",
+        "nothing",
+        "(wits",
+        "{a: wits, b: [1, 2]}.b.len()",
+        "\"a\" == \"b\" || wits > 2",
+        "wits + dexterity * 2",
+    ];
+
+    for _ in 0..2 {
+        for source in sources {
+            let fresh = compile(source, &env).map(|p| p.to_bytes().unwrap());
+            let reused = session.compile(source, &env).map(|p| p.to_bytes().unwrap());
+
+            match (fresh, reused) {
+                (Ok(fresh), Ok(reused)) => assert_eq!(fresh, reused, "{source}"),
+                (Err(fresh), Err(reused)) => {
+                    assert_eq!(fresh.to_string(), reused.to_string(), "{source}");
+                }
+                (fresh, reused) => panic!("{source}: {fresh:?} against {reused:?}"),
+            }
+        }
+    }
+
+    let ty = Type::option(Type::int());
+    let program = session.compile_as("None", &env, &options, &ty).unwrap();
+    assert_eq!(program.result_type(), ty);
+
+    let program = session.compile_with("wits", &env, &options).unwrap();
+    assert_eq!(program.result_type(), Type::int());
+}
+
+#[test]
+fn session_is_send_and_sync() {
+    fn is<T: Send + Sync>() {}
+    is::<Session>();
+}

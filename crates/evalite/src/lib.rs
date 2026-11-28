@@ -824,7 +824,7 @@ mod references_tests;
 #[cfg(test)]
 mod rewrite_tests;
 
-pub use self::check::{compile, compile_as, compile_debug, compile_with};
+pub use self::check::{Session, compile, compile_as, compile_debug, compile_with};
 pub use self::complete::{CompleteError, Completion, CompletionKind};
 pub use self::debug::DebugInfo;
 pub use self::env::{DeclareError, Environment, MAX_REPEATED_MIN};

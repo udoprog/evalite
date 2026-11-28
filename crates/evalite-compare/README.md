@@ -44,7 +44,7 @@ Benchmarks are `compare/<expression>/<engine>/{compile,evaluate}`.
 
 | Engine   | `compile`                                              | `evaluate` |
 |----------|--------------------------------------------------------|------------|
-| evalite  | `evalite::compile`: parse, type check, generate and verify a `Program` | `Machine::load` over a `Globals` store set once, `run` |
+| evalite  | `Session::compile` with a reused `Session`: parse, type check, generate and verify a `Program` | `Machine::load` over a `Globals` store set once, `run` |
 | evalexpr | `build_operator_tree`: tokenize and build a `Node`     | `Node::eval_with_context` against a filled `HashMapContext` |
 | fasteval | `Parser::parse` then `compile` into a reused, cleared `Slab`, which folds constants | `Instruction::eval` against a `BTreeMap<String, f64>` namespace |
 

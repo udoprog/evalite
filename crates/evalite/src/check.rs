@@ -13,7 +13,7 @@ use crate::lexer::parse_int;
 use crate::literal::type_prefix;
 use crate::message::Key;
 use crate::methods::{self, Associated, MethodSig, PathError};
-use crate::parser::{Options, Parsed, parse_with};
+use crate::parser::{Options, Parsed, emptied, parse_in, parse_with};
 use crate::program::{Constant, Global, HostFunction, Instr, Program, Scalar};
 use crate::references::{Literal, Recorder, Reference, ReferenceKind};
 use crate::sig::{Id, Mismatch, Shape, Unfit};
@@ -75,7 +75,9 @@ pub fn compile_with(
     env: &Environment,
     options: &Options,
 ) -> Result<Program, Diagnostics> {
-    Ok(compile_parsed(source, parse_with(source, options)?, env, None)?.0)
+    let parsed = parse_with(source, options)?;
+    let (program, _) = compile_tree(source, parsed, env, None, &mut Scratch::default(), false)?;
+    Ok(program)
 }
 
 /// Parse `source` with `options` and compile it against `env` as a value
@@ -120,7 +122,10 @@ pub fn compile_as(
     options: &Options,
     expected: &Type,
 ) -> Result<Program, Diagnostics> {
-    Ok(compile_parsed(source, parse_with(source, options)?, env, Some(expected))?.0)
+    let parsed = parse_with(source, options)?;
+    let scratch = &mut Scratch::default();
+    let (program, _) = compile_tree(source, parsed, env, Some(expected), scratch, false)?;
+    Ok(program)
 }
 
 /// Parse `source` with `options` and compile it against `env`, also giving
@@ -160,6 +165,94 @@ pub fn compile_debug(
     compile_parsed(source, parse_with(source, options)?, env, None)
 }
 
+/// Buffers kept from one compile to the next, so compiling many sources
+/// in a row allocates less.
+///
+/// It compiles as [`compile_with`] and [`compile_as`] do, with the same
+/// results.
+///
+/// # Examples
+///
+/// ```
+/// use evalite::{Environment, Options, Session, Type};
+///
+/// let mut env = Environment::new();
+/// env.value("wits", Type::int())?;
+///
+/// let mut session = Session::new();
+///
+/// for source in ["wits + 1", "wits.max(2)", "wits * wits"] {
+///     let program = session.compile(source, &env)?;
+///     assert_eq!(program.result_type(), Type::int());
+/// }
+///
+/// let program = session.compile_as("None", &env, &Options::new(), &Type::option(Type::int()))?;
+/// assert_eq!(program.result_type(), Type::option(Type::int()));
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Default)]
+pub struct Session {
+    parse: crate::parser::Scratch,
+    check: Scratch,
+}
+
+impl Session {
+    /// A session with no buffers yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// As [`compile`].
+    ///
+    /// # Errors
+    ///
+    /// As [`compile`].
+    pub fn compile(&mut self, source: &str, env: &Environment) -> Result<Program, Diagnostics> {
+        self.compile_with(source, env, &Options::new())
+    }
+
+    /// As [`compile_with`].
+    ///
+    /// # Errors
+    ///
+    /// As [`compile_with`].
+    pub fn compile_with(
+        &mut self,
+        source: &str,
+        env: &Environment,
+        options: &Options,
+    ) -> Result<Program, Diagnostics> {
+        self.compile_in(source, env, options, None)
+    }
+
+    /// As [`compile_as`].
+    ///
+    /// # Errors
+    ///
+    /// As [`compile_as`].
+    pub fn compile_as(
+        &mut self,
+        source: &str,
+        env: &Environment,
+        options: &Options,
+        expected: &Type,
+    ) -> Result<Program, Diagnostics> {
+        self.compile_in(source, env, options, Some(expected))
+    }
+
+    fn compile_in(
+        &mut self,
+        source: &str,
+        env: &Environment,
+        options: &Options,
+        expected: Option<&Type>,
+    ) -> Result<Program, Diagnostics> {
+        let parsed = parse_in(source, options, &mut self.parse)?;
+        let (program, _) = compile_tree(source, parsed, env, expected, &mut self.check, false)?;
+        Ok(program)
+    }
+}
+
 /// Compile what [`parse_with`] made of `source`, with its debug
 /// information. Its syntax errors are reported with the type errors, in
 /// source order, and its `Error` nodes check as anything. With an
@@ -170,8 +263,22 @@ pub(crate) fn compile_parsed(
     env: &Environment,
     expected: Option<&Type>,
 ) -> Result<(Program, DebugInfo), Diagnostics> {
+    compile_tree(source, parsed, env, expected, &mut Scratch::default(), true)
+}
+
+/// [`compile_parsed`] with the buffers of `scratch`, which it gives back,
+/// and the spans of its debug information only when `debug`.
+fn compile_tree(
+    source: &str,
+    parsed: Parsed,
+    env: &Environment,
+    expected: Option<&Type>,
+    scratch: &mut Scratch,
+    debug: bool,
+) -> Result<(Program, DebugInfo), Diagnostics> {
     let Parsed { tree, reporter } = parsed;
-    let mut compiler = Compiler::new(source, env, reporter).map_err(Diagnostics::one)?;
+    let mut compiler =
+        Compiler::new(source, env, reporter, scratch, debug).map_err(Diagnostics::one)?;
 
     let root = tree
         .first()
@@ -193,7 +300,9 @@ pub(crate) fn references_parsed(
     env: &Environment,
 ) -> Result<Vec<Reference>, Diagnostics> {
     let Parsed { tree, reporter } = parsed;
-    let mut compiler = Compiler::new(source, env, reporter).map_err(Diagnostics::one)?;
+    let mut scratch = Scratch::default();
+    let mut compiler =
+        Compiler::new(source, env, reporter, &mut scratch, false).map_err(Diagnostics::one)?;
     compiler.recorder = Some(Recorder::default());
 
     let root = tree
@@ -392,6 +501,86 @@ struct Value {
     path: Option<u32>,
 }
 
+/// The buffers of a [`Compiler`] that no [`Program`] keeps, emptied at
+/// the start of each compile. The compiler works in them in place. Its Fx
+/// maps are keyed by slots and addresses, which no source chooses, and
+/// keep the seed of the first compile that allocated them.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    /// By text, which the source chooses, so hashed with SipHash.
+    strings: HashMap<String, u32>,
+    /// The type of each global used so far, by its slot, so each is
+    /// interned once.
+    global_types: HashMap<u32, TypeId, FxBuildHasher>,
+    /// Mapping from `env.types` ids to `self.types` ids, so shared global
+    /// types are copied once per compile.
+    env_types: Vec<Option<TypeId>>,
+    /// By name, which the environment chooses, so hashed with SipHash.
+    function_ids: HashMap<(String, Vec<TypeId>), u32>,
+    /// The id of each host function's parameter and result type met so
+    /// far, by the address the environment holds it at, so each is
+    /// interned once however many calls there are.
+    declared: HashMap<usize, TypeId, FxBuildHasher>,
+    values: Vec<Value>,
+    /// The buffer of [`Compiler::popped`].
+    popped: Vec<Value>,
+    /// `&&` and `||` jumps waiting for their right operands.
+    jumps: Vec<usize>,
+    /// Each group of siblings: a list's entries, a map's values, the
+    /// operands of `==`.
+    siblings: Vec<Sibling>,
+    /// The work list's buffer, between runs.
+    work: Vec<WorkSlot>,
+}
+
+impl Scratch {
+    /// Empty it for a compile whose type table hashes with `hasher`.
+    fn reset(&mut self, hasher: FxBuildHasher) {
+        self.strings.clear();
+        self.env_types.clear();
+        self.function_ids.clear();
+        self.popped.clear();
+        self.jumps.clear();
+        self.siblings.clear();
+
+        if self.values.capacity() == 0 {
+            self.values = Vec::with_capacity(8);
+        } else {
+            self.values.clear();
+        }
+
+        // A map with no buffer to keep takes the table's seed.
+        if self.global_types.capacity() == 0 {
+            self.global_types = HashMap::with_hasher(hasher);
+        } else {
+            self.global_types.clear();
+        }
+
+        if self.declared.capacity() == 0 {
+            self.declared = HashMap::with_hasher(hasher);
+        } else {
+            self.declared.clear();
+        }
+    }
+}
+
+/// Room for a [`Work`] in a kept buffer, which holds no tree, so a
+/// [`Session`] is `Send` and `Sync`. Of the same layout, the buffer is
+/// reused in place by [`recycle`].
+#[derive(Clone, Copy)]
+struct WorkSlot {
+    _words: [u64; WORK_WORDS],
+}
+
+const WORK_WORDS: usize = size_of::<Work<'static>>().div_ceil(size_of::<u64>());
+
+/// `vec` emptied, as a `Vec` of another type of the same layout, which
+/// keeps its allocation.
+fn recycle<T, U>(mut vec: Vec<T>) -> Vec<U> {
+    vec.clear();
+    vec.into_iter().filter_map(|_| None).collect()
+}
+
 struct Compiler<'a> {
     source: &'a str,
     env: &'a Environment,
@@ -399,32 +588,17 @@ struct Compiler<'a> {
     int: TypeId,
     bool: TypeId,
     constants: Vec<Constant>,
-    /// By text, which the source chooses, so hashed with SipHash.
-    strings: HashMap<String, u32>,
     globals: Vec<Global>,
-    /// The type of each global used so far, by its slot, so each is
-    /// interned once.
-    global_types: HashMap<u32, TypeId, FxBuildHasher>,
-    /// Mapping from `env.types` ids to `self.types` ids, so shared global
-    /// types are copied once per compile.
-    env_types: Vec<Option<TypeId>>,
     functions: Vec<HostFunction>,
-    /// By name, which the environment chooses, so hashed with SipHash.
-    function_ids: HashMap<(String, Vec<TypeId>), u32>,
-    /// The id of each host function's parameter and result type met so
-    /// far, by where the environment holds it, so each is interned once
-    /// however many calls there are.
-    declared: HashMap<*const Type, TypeId, FxBuildHasher>,
     code: Vec<Instr>,
-    /// The span of each instruction of `code`.
+    /// The span of each instruction of `code`, when `debug`.
     spans: Vec<Span<u32>>,
+    debug: bool,
     /// The span of the expression whose code is being emitted.
     span: Span<u32>,
     /// What the globals and host functions so far hold.
     held: Held,
-    values: Vec<Value>,
-    /// `&&` and `||` jumps waiting for their right operands.
-    jumps: Vec<usize>,
+    s: &'a mut Scratch,
     /// The type of an expression in error, which fits everywhere and is
     /// never reported again. It is no type of `types`, so it never reaches
     /// a program.
@@ -432,18 +606,21 @@ struct Compiler<'a> {
     reporter: Reporter,
     /// The references so far, when they are asked for.
     recorder: Option<Recorder>,
-    /// Each group of siblings: a list's entries, a map's values, the
-    /// operands of `==`.
-    siblings: Vec<Sibling>,
     /// The type of a `None` waiting for a sibling to give it its type.
     /// Like [`error`](Self::error), it is no type of `types`.
     pending: TypeId,
 }
 
 impl<'a> Compiler<'a> {
-    fn new(source: &'a str, env: &'a Environment, reporter: Reporter) -> Result<Self, Diagnostic> {
+    fn new(
+        source: &'a str,
+        env: &'a Environment,
+        reporter: Reporter,
+        s: &'a mut Scratch,
+        debug: bool,
+    ) -> Result<Self, Diagnostic> {
         let mut types = Types::new();
-        let hasher = types.hasher();
+        s.reset(types.hasher());
         let int = types.add(TypeNode::Int).ok_or_else(|| internal("no Int"))?;
         let bool = types
             .add(TypeNode::Bool)
@@ -459,23 +636,21 @@ impl<'a> Compiler<'a> {
             int,
             bool,
             constants: Vec::new(),
-            strings: HashMap::new(),
             globals: Vec::new(),
-            global_types: HashMap::with_hasher(hasher),
-            env_types: Vec::new(),
             functions: Vec::new(),
-            function_ids: HashMap::new(),
-            declared: HashMap::with_hasher(hasher),
             code: Vec::with_capacity(est_ops),
-            spans: Vec::with_capacity(est_ops),
+            spans: if debug {
+                Vec::with_capacity(est_ops)
+            } else {
+                Vec::new()
+            },
+            debug,
             span: Span::point(0),
             held: Held::default(),
-            values: Vec::with_capacity(8),
-            jumps: Vec::new(),
+            s,
             error: TypeId(u32::MAX),
             reporter,
             recorder: None,
-            siblings: Vec::new(),
             pending: TypeId(u32::MAX - 1),
         })
     }
@@ -517,14 +692,14 @@ impl<'a> Compiler<'a> {
     /// The id of `ty`, a type the environment declares, interned on first
     /// use only: interning walks the whole type.
     fn declared(&mut self, ty: &'a Type) -> Option<TypeId> {
-        let key = std::ptr::from_ref(ty);
+        let key = std::ptr::from_ref(ty).addr();
 
-        if let Some(id) = self.declared.get(&key) {
+        if let Some(id) = self.s.declared.get(&key) {
             return Some(*id);
         }
 
         let id = self.types.intern(ty)?;
-        self.declared.insert(key, id);
+        self.s.declared.insert(key, id);
         Some(id)
     }
 
@@ -573,7 +748,10 @@ impl<'a> Compiler<'a> {
     /// when the program is finished.
     fn emit(&mut self, instr: Instr) {
         self.code.push(instr);
-        self.spans.push(self.span);
+
+        if self.debug {
+            self.spans.push(self.span);
+        }
     }
 
     /// Drop the code from `start`.
@@ -588,7 +766,7 @@ impl<'a> Compiler<'a> {
 
     /// Push a value that is part of the reference `path`.
     fn push_path(&mut self, ty: TypeId, span: Span<u32>, path: Option<u32>) {
-        self.values.push(Value { ty, span, path });
+        self.s.values.push(Value { ty, span, path });
     }
 
     /// Start a reference at `name`, when references are recorded.
@@ -614,19 +792,42 @@ impl<'a> Compiler<'a> {
     }
 
     fn pop(&mut self) -> Result<Value, Diagnostic> {
-        self.values
+        self.s
+            .values
             .pop()
             .ok_or_else(|| internal("no value where one was expected"))
     }
 
-    /// The last `n` values, in order.
-    fn pop_n(&mut self, n: usize) -> Result<Vec<Value>, Diagnostic> {
-        let at = self
+    /// Where the last `n` values start.
+    fn last_n(&self, n: usize) -> Result<usize, Diagnostic> {
+        self.s
             .values
             .len()
             .checked_sub(n)
-            .ok_or_else(|| internal("fewer values than expected"))?;
-        Ok(self.values.split_off(at))
+            .ok_or_else(|| internal("fewer values than expected"))
+    }
+
+    /// Drop the last `n` values.
+    fn drop_n(&mut self, n: usize) -> Result<(), Diagnostic> {
+        let at = self.last_n(n)?;
+        self.s.values.truncate(at);
+        Ok(())
+    }
+
+    /// Pop the last `n` values and run `f` over them, in order, in a
+    /// buffer kept for the next.
+    fn popped(
+        &mut self,
+        n: usize,
+        f: impl FnOnce(&mut Self, &[Value]) -> Result<(), Diagnostic>,
+    ) -> Result<(), Diagnostic> {
+        let at = self.last_n(n)?;
+        let mut popped = std::mem::take(&mut self.s.popped);
+        popped.clear();
+        popped.extend(self.s.values.drain(at..));
+        let result = f(self, &popped);
+        self.s.popped = popped;
+        result
     }
 
     /// Whether any of `values` is in error.
@@ -650,7 +851,7 @@ impl<'a> Compiler<'a> {
         };
 
         let expect = expected.map_or(Expect::Nothing, Expect::Type);
-        let mut work = Vec::with_capacity(16);
+        let mut work: Vec<Work<'a>> = emptied(recycle(std::mem::take(&mut self.s.work)), 16);
         work.push(Work::Enter(root, expect));
 
         while let Some(item) = work.pop() {
@@ -669,8 +870,10 @@ impl<'a> Compiler<'a> {
             }
         }
 
+        self.s.work = recycle(work);
+
         // What is in error has been reported already.
-        if let (Some(expected), [value]) = (expected, self.values.as_slice())
+        if let (Some(expected), [value]) = (expected, self.s.values.as_slice())
             && value.ty != expected
             && value.ty != self.error
         {
@@ -700,37 +903,56 @@ impl<'a> Compiler<'a> {
                         _ => Instr::Or(0),
                     };
 
-                    self.jumps.push(self.code.len());
+                    self.s.jumps.push(self.code.len());
                     self.emit(instr);
                 }
                 Work::LogicExit(node, op) => self.logic(node, op)?,
                 Work::Paren(node) => {
                     let value = self
+                        .s
                         .values
                         .last_mut()
                         .ok_or_else(|| internal("an empty parenthesis"))?;
                     value.span = node.span();
                 }
                 Work::Call(node, overloads, name, path) => {
-                    self.call(node, overloads, name, path)?;
+                    self.popped(args(node).count(), |c, values| {
+                        c.call(node, overloads, name, path, values)
+                    })?;
                 }
-                Work::Path(node, associated, path) => self.path(node, associated, path)?,
+                Work::Path(node, associated, path) => {
+                    self.popped(args(node).count(), |c, values| {
+                        c.path(node, associated, path, values)
+                    })?;
+                }
                 Work::Method(node) => self.method(node, work)?,
-                Work::MethodExit(node, method) => self.method_exit(node, method)?,
+                Work::MethodExit(node, method) => {
+                    self.popped(args(node).count(), |c, values| {
+                        c.method_exit(node, method, values)
+                    })?;
+                }
                 Work::Field(node) => self.field(node)?,
                 Work::Index(node) => self.index(node, work)?,
                 Work::IndexExit(node) => self.index_exit(node)?,
                 Work::Unwrap(node) => self.unwrap(node)?,
-                Work::List { node, start } => self.list(node, start)?,
+                Work::List { node, start } => {
+                    self.popped(exprs(node).count(), |c, values| c.list(node, start, values))?;
+                }
                 Work::Map {
                     node,
                     order,
                     keys,
                     key,
-                } => self.map_exit(node, &order, keys, key)?,
-                Work::Record { node, names, want } => self.record_exit(node, names, want)?,
+                } => self.popped(order.len(), |c, values| {
+                    c.map_exit(node, &order, keys, key, values)
+                })?,
+                Work::Record { node, names, want } => {
+                    self.popped(names.len(), |c, values| {
+                        c.record_exit(node, names, want, values)
+                    })?;
+                }
                 Work::Discard(node, n) => {
-                    self.pop_n(n)?;
+                    self.drop_n(n)?;
                     self.push(self.error, node.span());
                 }
             }
@@ -927,7 +1149,7 @@ impl<'a> Compiler<'a> {
             Expect::Sibling { slot, depth } => {
                 // A layer is only waited in while the slot has no type, so
                 // this rarely walks.
-                let mut ty = self.siblings.get(slot).and_then(|s| s.ty);
+                let mut ty = self.s.siblings.get(slot).and_then(|s| s.ty);
 
                 for _ in 0..depth {
                     ty = match self.types.get(ty?) {
@@ -945,8 +1167,8 @@ impl<'a> Compiler<'a> {
 
     /// A new group of siblings, of no type yet.
     fn sibling_slot(&mut self) -> usize {
-        let slot = self.siblings.len();
-        self.siblings.push(Sibling::default());
+        let slot = self.s.siblings.len();
+        self.s.siblings.push(Sibling::default());
         slot
     }
 
@@ -954,10 +1176,10 @@ impl<'a> Compiler<'a> {
     /// earlier sibling gave it one or it is in error or waiting, and each
     /// `None` waiting for it gets it.
     fn settle(&mut self, slot: usize) {
-        let ty = self.values.last().map(|v| v.ty);
+        let ty = self.s.values.last().map(|v| v.ty);
         let ty = ty.filter(|ty| *ty != self.error && *ty != self.pending);
 
-        let Some(sibling) = self.siblings.get_mut(slot) else {
+        let Some(sibling) = self.s.siblings.get_mut(slot) else {
             return;
         };
 
@@ -1006,7 +1228,7 @@ impl<'a> Compiler<'a> {
                 }
             }
 
-            let Some(value) = self.values.get_mut(p.value) else {
+            let Some(value) = self.s.values.get_mut(p.value) else {
                 continue;
             };
 
@@ -1027,13 +1249,13 @@ impl<'a> Compiler<'a> {
     /// After the siblings of `slot`: each `None`, `[]` or `{}` still
     /// waiting has no type.
     fn finish_slot(&mut self, slot: usize) {
-        let pending = match self.siblings.get_mut(slot) {
+        let pending = match self.s.siblings.get_mut(slot) {
             Some(sibling) => std::mem::take(&mut sibling.pending),
             None => return,
         };
 
         for p in pending {
-            if let Some(value) = self.values.get_mut(p.value) {
+            if let Some(value) = self.s.values.get_mut(p.value) {
                 value.ty = self.error;
                 self.report(Diagnostic::new(p.span, p.shape.error(None)));
             }
@@ -1064,8 +1286,9 @@ impl<'a> Compiler<'a> {
         depth: usize,
         span: Span<u32>,
     ) -> Result<(), Diagnostic> {
-        let (code, value) = (self.code.len(), self.values.len());
+        let (code, value) = (self.code.len(), self.s.values.len());
         let sibling = self
+            .s
             .siblings
             .get_mut(slot)
             .ok_or_else(|| internal("a literal of no siblings"))?;
@@ -1249,13 +1472,13 @@ impl<'a> Compiler<'a> {
     }
 
     fn string(&mut self, text: String) -> Result<u32, Diagnostic> {
-        if let Some(c) = self.strings.get(&text) {
+        if let Some(c) = self.s.strings.get(&text) {
             return Ok(*c);
         }
 
         let c = count(self.constants.len())?;
         self.constants.push(Constant::String(text.clone()));
-        self.strings.insert(text, c);
+        self.s.strings.insert(text, c);
         Ok(c)
     }
 
@@ -1275,13 +1498,13 @@ impl<'a> Compiler<'a> {
             return Err(Diagnostic::new(at, kind));
         };
 
-        if let Some(ty) = self.global_types.get(&slot.at) {
+        if let Some(ty) = self.s.global_types.get(&slot.at) {
             return Ok((slot.at, *ty));
         }
 
         let ty = self
             .types
-            .copy_from(&self.env.types, slot.ty_id, &mut self.env_types)
+            .copy_from(&self.env.types, slot.ty_id, &mut self.s.env_types)
             .ok_or_else(|| internal("an environment type outside its table"))?;
         self.hold(ty, at)?;
         self.globals.push(Global {
@@ -1289,7 +1512,7 @@ impl<'a> Compiler<'a> {
             ty,
             slot: slot.at,
         });
-        self.global_types.insert(slot.at, ty);
+        self.s.global_types.insert(slot.at, ty);
         Ok((slot.at, ty))
     }
 
@@ -1435,6 +1658,7 @@ impl<'a> Compiler<'a> {
         let span = node.span();
 
         let jump = self
+            .s
             .jumps
             .pop()
             .ok_or_else(|| internal("no jump to patch"))?;
@@ -1477,12 +1701,12 @@ impl<'a> Compiler<'a> {
         overloads: &'a [Overload],
         name: String,
         path: Option<u32>,
+        values: &[Value],
     ) -> Result<(), Diagnostic> {
-        let values = self.pop_n(args(node).count())?;
         let found = values.iter().map(|v| v.ty).collect::<Vec<_>>();
         let span = node.span();
 
-        if self.any_error(&values) {
+        if self.any_error(values) {
             self.push(self.error, span);
             return Ok(());
         }
@@ -1494,7 +1718,7 @@ impl<'a> Compiler<'a> {
                 Ok(resolved) => {
                     self.emit_call(&name, resolved, &found, span)?;
 
-                    if let Some(value) = self.values.last_mut() {
+                    if let Some(value) = self.s.values.last_mut() {
                         value.path = path;
                     }
 
@@ -1520,7 +1744,7 @@ impl<'a> Compiler<'a> {
                 };
 
                 let args = args_of(node);
-                Err(self.described(mismatch, callee, &values, &args, node))
+                Err(self.described(mismatch, callee, values, &args, node))
             }
             _ => Err(Diagnostic::new(
                 span,
@@ -1572,7 +1796,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), Diagnostic> {
         let key = (name.to_owned(), found.to_vec());
 
-        let f = match self.function_ids.get(&key) {
+        let f = match self.s.function_ids.get(&key) {
             Some(f) => *f,
             None => {
                 let f = count(self.functions.len())?;
@@ -1586,7 +1810,7 @@ impl<'a> Compiler<'a> {
                     params: found.to_vec(),
                     ret,
                 });
-                self.function_ids.insert(key, f);
+                self.s.function_ids.insert(key, f);
                 f
             }
         };
@@ -1602,11 +1826,11 @@ impl<'a> Compiler<'a> {
         node: N<'a>,
         associated: Associated,
         path: String,
+        values: &[Value],
     ) -> Result<(), Diagnostic> {
-        let values = self.pop_n(args(node).count())?;
         let span = node.span();
 
-        if self.any_error(&values) {
+        if self.any_error(values) {
             self.push(self.error, span);
             return Ok(());
         }
@@ -1624,7 +1848,7 @@ impl<'a> Compiler<'a> {
                 let unfit = unfit.map(|t| t.1);
                 let callee = |_: &Self, _| Callee::Function(path);
                 let args = args_of(node);
-                return Err(self.mismatch(unfit, callee, &values, &args, node));
+                return Err(self.mismatch(unfit, callee, values, &args, node));
             }
         };
 
@@ -1789,6 +2013,7 @@ impl<'a> Compiler<'a> {
 
     fn method(&mut self, node: N<'a>, work: &mut Vec<Work<'a>>) -> Result<(), Diagnostic> {
         let receiver = *self
+            .s
             .values
             .last()
             .ok_or_else(|| internal("a method without a receiver"))?;
@@ -1842,12 +2067,16 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn method_exit(&mut self, node: N<'a>, method: &MethodSig) -> Result<(), Diagnostic> {
-        let values = self.pop_n(args(node).count())?;
+    fn method_exit(
+        &mut self,
+        node: N<'a>,
+        method: &MethodSig,
+        values: &[Value],
+    ) -> Result<(), Diagnostic> {
         let receiver = self.pop()?;
         let span = node.span();
 
-        if self.any_error(&values) {
+        if self.any_error(values) {
             self.push(self.error, span);
             return Ok(());
         }
@@ -1869,7 +2098,7 @@ impl<'a> Compiler<'a> {
                     name: method.name.to_owned(),
                 };
                 let args = args_of(node);
-                return Err(self.mismatch(unfit.map(|t| t.1), callee, &values, &args, node));
+                return Err(self.mismatch(unfit.map(|t| t.1), callee, values, &args, node));
             }
         };
 
@@ -1976,6 +2205,7 @@ impl<'a> Compiler<'a> {
 
     fn index(&mut self, node: N<'a>, work: &mut Vec<Work<'a>>) -> Result<(), Diagnostic> {
         let receiver = *self
+            .s
             .values
             .last()
             .ok_or_else(|| internal("an index without a receiver"))?;
@@ -2077,9 +2307,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn list(&mut self, node: N<'a>, start: usize) -> Result<(), Diagnostic> {
-        let n = exprs(node).count();
-        let values = self.pop_n(n)?;
+    fn list(&mut self, node: N<'a>, start: usize, values: &[Value]) -> Result<(), Diagnostic> {
         let span = node.span();
 
         let Some(first) = values.first() else {
@@ -2128,7 +2356,7 @@ impl<'a> Compiler<'a> {
         });
 
         match items {
-            Some(items) if items.len() == n => {
+            Some(items) if items.len() == values.len() => {
                 self.truncate(start);
 
                 let c = count(self.constants.len())?;
@@ -2137,7 +2365,7 @@ impl<'a> Compiler<'a> {
             }
             _ => {
                 self.emit(Instr::List {
-                    len: count(n)?,
+                    len: count(values.len())?,
                     entry,
                 });
             }
@@ -2379,11 +2607,11 @@ impl<'a> Compiler<'a> {
         node: N<'a>,
         names: Vec<(String, Span<u32>)>,
         want: Option<TypeId>,
+        values: &[Value],
     ) -> Result<(), Diagnostic> {
-        let values = self.pop_n(names.len())?;
         let span = node.span();
 
-        if self.any_error(&values) {
+        if self.any_error(values) {
             self.push(self.error, span);
             return Ok(());
         }
@@ -2397,7 +2625,7 @@ impl<'a> Compiler<'a> {
 
         let fields = names
             .into_iter()
-            .zip(&values)
+            .zip(values)
             .map(|((name, _), value)| FieldNode { name, ty: value.ty })
             .collect();
 
@@ -2570,8 +2798,8 @@ impl<'a> Compiler<'a> {
         order: &[usize],
         keys: u32,
         key: TypeId,
+        values: &[Value],
     ) -> Result<(), Diagnostic> {
-        let values = self.pop_n(order.len())?;
         let span = node.span();
 
         // The values in the order they are written.
@@ -2623,29 +2851,29 @@ impl<'a> Compiler<'a> {
     }
 
     /// The program, unless any diagnostic was reported.
-    fn finish(self) -> Result<(Program, DebugInfo), Diagnostics> {
-        if let Some(diagnostics) = self.reporter.finish() {
+    fn finish(&mut self) -> Result<(Program, DebugInfo), Diagnostics> {
+        if let Some(diagnostics) = std::mem::take(&mut self.reporter).finish() {
             return Err(diagnostics);
         }
 
-        let [value] = self.values.as_slice() else {
+        let [value] = self.s.values.as_slice() else {
             return Err(Diagnostics::one(internal("not one value at the end")));
         };
 
         let program = Program::verify(
             self.env.fingerprint(),
-            self.types,
-            self.constants,
-            self.globals,
-            self.functions,
-            self.code,
+            std::mem::take(&mut self.types),
+            std::mem::take(&mut self.constants),
+            std::mem::take(&mut self.globals),
+            std::mem::take(&mut self.functions),
+            std::mem::take(&mut self.code),
             value.ty,
         )
         .map_err(|e| {
             Diagnostics::one(internal(format!("the compiled program is invalid: {e:#}")))
         })?;
 
-        Ok((program, DebugInfo::new(self.spans)))
+        Ok((program, DebugInfo::new(std::mem::take(&mut self.spans))))
     }
 }
 

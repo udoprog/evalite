@@ -491,23 +491,11 @@ pub(crate) enum TypeNode {
 /// The types a program uses, each once, every part before what holds it.
 #[derive(Debug, Clone)]
 pub(crate) struct Types {
-    nodes: Vec<TypeNode>,
+    entries: Vec<Entry>,
     /// The latest type of each hash of its node, with the earlier ones of
-    /// the same hash chained through `next`. The leaves are not here.
+    /// the same hash chained through [`Entry::next`]. The leaves are not
+    /// here.
     heads: HashMap<u64, TypeId, BuildHasherDefault<Passthrough>>,
-    /// For each type, the earlier one of the same hash.
-    next: Vec<Option<TypeId>>,
-    /// How deeply each type nests.
-    depths: Vec<usize>,
-    /// How many nodes each type has with its shared parts written out,
-    /// saturating.
-    sizes: Vec<usize>,
-    /// The words a value of each type takes where it is held.
-    widths: Vec<usize>,
-    /// The word offset of each field of each record, in name order, so a
-    /// field is found by offset or name in logarithmic time, then the words
-    /// the fields take together. Empty for other types.
-    offsets: Vec<Vec<usize>>,
     /// The ids of `Int`, `Bool` and `String`, found without hashing.
     leaves: [Option<TypeId>; 3],
     /// Where each list, option and map node's hash starts, random for
@@ -518,18 +506,32 @@ pub(crate) struct Types {
     keys: RandomState,
 }
 
+/// A type of [`Types`] and what is worked out once when it is added.
+#[derive(Debug, Clone)]
+struct Entry {
+    node: TypeNode,
+    /// The earlier type of the same hash.
+    next: Option<TypeId>,
+    /// How deeply it nests.
+    depth: usize,
+    /// How many nodes it has with its shared parts written out,
+    /// saturating.
+    size: usize,
+    /// The words a value of it takes where it is held.
+    width: usize,
+    /// The word offset of each field of a record, in name order, so a
+    /// field is found by offset or name in logarithmic time. Empty for
+    /// other types.
+    offsets: Box<[usize]>,
+}
+
 impl Default for Types {
     fn default() -> Self {
         let keys = RandomState::new();
 
         Self {
-            nodes: Vec::new(),
+            entries: Vec::new(),
             heads: HashMap::default(),
-            next: Vec::new(),
-            depths: Vec::new(),
-            sizes: Vec::new(),
-            widths: Vec::new(),
-            offsets: Vec::new(),
             leaves: [None; 3],
             seed: keys.hash_one(0u8),
             keys,
@@ -568,8 +570,9 @@ impl Hasher for Passthrough {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct FxHasher(u64);
 
-/// A [`BuildHasher`] for [`FxHasher`] seeded per table or verification pass.
-#[derive(Debug, Clone, Copy)]
+/// A [`BuildHasher`] for [`FxHasher`] seeded per table or verification
+/// pass. Its default, seeded 0, is only a placeholder for an empty map.
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct FxBuildHasher(u64);
 
 impl FxBuildHasher {
@@ -655,13 +658,8 @@ impl Types {
         let keys = RandomState::new();
 
         Self {
-            nodes: Vec::with_capacity(nodes),
+            entries: Vec::with_capacity(nodes),
             heads: HashMap::with_capacity_and_hasher(non_leaves, BuildHasherDefault::default()),
-            next: Vec::with_capacity(nodes),
-            depths: Vec::with_capacity(nodes),
-            sizes: Vec::with_capacity(nodes),
-            widths: Vec::with_capacity(nodes),
-            offsets: Vec::with_capacity(nodes),
             leaves: [None; 3],
             seed: keys.hash_one(0u8),
             keys,
@@ -672,12 +670,21 @@ impl Types {
         FxBuildHasher::new(self.seed)
     }
 
-    pub(crate) fn nodes(&self) -> &[TypeNode] {
-        &self.nodes
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn nodes(&self) -> impl ExactSizeIterator<Item = &TypeNode> {
+        self.entries.iter().map(|e| &e.node)
+    }
+
+    fn entry(&self, id: TypeId) -> Option<&Entry> {
+        self.entries.get(id.index())
     }
 
     pub(crate) fn get(&self, id: TypeId) -> Option<&TypeNode> {
-        self.nodes.get(id.index())
+        Some(&self.entry(id)?.node)
     }
 
     pub(crate) fn find(&self, node: &TypeNode) -> Option<TypeId> {
@@ -733,10 +740,7 @@ impl Types {
         self.heads
             .values()
             .map(|&head| {
-                std::iter::successors(Some(head), |id| {
-                    self.next.get(id.index()).copied().flatten()
-                })
-                .count()
+                std::iter::successors(Some(head), |id| self.entry(*id).and_then(|e| e.next)).count()
             })
             .max()
             .unwrap_or(0)
@@ -747,11 +751,13 @@ impl Types {
         let mut at = self.heads.get(&hash).copied();
 
         while let Some(id) = at {
-            if self.nodes.get(id.index()).is_some_and(&is) {
+            let entry = self.entry(id)?;
+
+            if is(&entry.node) {
                 return Some(id);
             }
 
-            at = self.next.get(id.index()).copied().flatten();
+            at = entry.next;
         }
 
         None
@@ -763,7 +769,7 @@ impl Types {
     pub(crate) fn comparable(&self, id: TypeId) -> bool {
         let mut at = id;
 
-        for _ in 0..=self.nodes.len() {
+        for _ in 0..=self.entries.len() {
             match self.get(at) {
                 Some(TypeNode::Int | TypeNode::Bool) => return true,
                 Some(TypeNode::Option(inner)) => at = *inner,
@@ -811,7 +817,7 @@ impl Types {
     /// option, so `Option<Int>` is two words and `Option<Option<Int>>`
     /// three. It is worked out once, when the type is added.
     pub(crate) fn width(&self, id: TypeId) -> usize {
-        self.widths.get(id.index()).copied().unwrap_or(1)
+        self.entry(id).map_or(1, |e| e.width)
     }
 
     /// The word offset of each field of the record `fields` from its
@@ -829,11 +835,13 @@ impl Types {
 
     /// The field of the record `id` at `at` words from its start.
     pub(crate) fn field_at(&self, id: TypeId, at: usize) -> Option<&FieldNode> {
-        let TypeNode::Record(fields) = self.get(id)? else {
+        let entry = self.entry(id)?;
+
+        let TypeNode::Record(fields) = &entry.node else {
             return None;
         };
 
-        let n = self.offsets.get(id.index())?.binary_search(&at).ok()?;
+        let n = entry.offsets.binary_search(&at).ok()?;
         fields.get(n)
     }
 
@@ -846,29 +854,30 @@ impl Types {
     /// The field of the record `id` named `name`, its index in name order
     /// and its word offset.
     pub(crate) fn field_index(&self, id: TypeId, name: &str) -> Option<(usize, usize, &FieldNode)> {
-        let TypeNode::Record(fields) = self.get(id)? else {
+        let entry = self.entry(id)?;
+
+        let TypeNode::Record(fields) = &entry.node else {
             return None;
         };
 
         let n = fields
             .binary_search_by(|f| f.name.as_str().cmp(name))
             .ok()?;
-        Some((n, *self.offsets.get(id.index())?.get(n)?, fields.get(n)?))
+        Some((n, *entry.offsets.get(n)?, fields.get(n)?))
     }
 
     /// The word offset of each field of the record `id`, in name order:
     /// empty for any other type.
     pub(crate) fn offsets(&self, id: TypeId) -> &[usize] {
-        let offsets = self.offsets.get(id.index()).map_or(&[][..], Vec::as_slice);
+        let offsets = self.entry(id).map_or(&[][..], |e| &e.offsets[..]);
         offsets.split_last().map_or(&[][..], |(_, fields)| fields)
     }
 
     /// The words the fields of the record `id` take, worked out when the
     /// type was added; 0 for any other type.
     pub(crate) fn record_len(&self, id: TypeId) -> usize {
-        self.offsets
-            .get(id.index())
-            .and_then(|offsets| offsets.last())
+        self.entry(id)
+            .and_then(|e| e.offsets.last())
             .copied()
             .unwrap_or(0)
     }
@@ -881,12 +890,12 @@ impl Types {
     }
 
     fn depth(&self, id: TypeId) -> usize {
-        self.depths.get(id.index()).copied().unwrap_or(usize::MAX)
+        self.entry(id).map_or(usize::MAX, |e| e.depth)
     }
 
     /// The nodes type `id` has with its shared parts written out.
     pub(crate) fn size(&self, id: TypeId) -> usize {
-        self.sizes.get(id.index()).copied().unwrap_or(usize::MAX)
+        self.entry(id).map_or(usize::MAX, |e| e.size)
     }
 
     /// The nodes `node` would have with its shared parts written out.
@@ -957,7 +966,7 @@ impl Types {
             _ => 1,
         };
 
-        let id = TypeId(u32::try_from(self.nodes.len()).ok()?);
+        let id = TypeId(u32::try_from(self.entries.len()).ok()?);
         let leaf = leaf(&node);
 
         let offsets = match &node {
@@ -971,9 +980,9 @@ impl Types {
                 }
 
                 offsets.push(at);
-                offsets
+                offsets.into_boxed_slice()
             }
-            _ => Vec::new(),
+            _ => Box::default(),
         };
 
         let before = match leaf {
@@ -985,12 +994,14 @@ impl Types {
             *slot = Some(id);
         }
 
-        self.nodes.push(node);
-        self.next.push(before);
-        self.depths.push(depth);
-        self.sizes.push(size);
-        self.widths.push(width);
-        self.offsets.push(offsets);
+        self.entries.push(Entry {
+            node,
+            next: before,
+            depth,
+            size,
+            width,
+            offsets,
+        });
         Some(id)
     }
 
@@ -1299,7 +1310,7 @@ impl Types {
                 None => false,
             };
 
-            let same = match (self.nodes.get(id.index()), kind) {
+            let same = match (self.get(id), kind) {
                 (Some(TypeNode::Map { key, value }), Kind::Map(k, v)) => {
                     part(*key, k) && part(*value, v)
                 }
@@ -1327,7 +1338,7 @@ impl Types {
     /// both reach the same leaf. The record or map is not compared.
     fn follow<'a>(&self, mut id: TypeId, mut ty: &'a Type) -> Option<Option<(TypeId, &'a Type)>> {
         loop {
-            match (self.nodes.get(id.index())?, &ty.0) {
+            match (self.get(id)?, &ty.0) {
                 (TypeNode::Int, Kind::Int)
                 | (TypeNode::Bool, Kind::Bool)
                 | (TypeNode::String, Kind::String) => return Some(None),
@@ -1348,7 +1359,7 @@ impl Types {
     /// Each node is marked once over every call, so any number of calls
     /// walk the table once. `None` when `id` is not in the table.
     pub(crate) fn hold(&self, held: &mut Held, id: TypeId) -> Option<()> {
-        let size = *self.sizes.get(id.index())?;
+        let size = self.entry(id)?.size;
         held.nodes = held.nodes.saturating_add(size);
 
         if held.marked.get(id.index()).copied().unwrap_or(false) {
@@ -1362,7 +1373,7 @@ impl Types {
         *held.marked.get_mut(id.index())? = true;
         held.reached = held.reached.saturating_add(size);
 
-        let node = self.nodes.get(id.index())?;
+        let node = self.get(id)?;
 
         if matches!(node, TypeNode::Int | TypeNode::Bool | TypeNode::String) {
             return Some(());
@@ -1383,8 +1394,9 @@ impl Types {
             }
 
             *marked = true;
-            held.reached = held.reached.saturating_add(*self.sizes.get(id.index())?);
-            for_each_part(self.nodes.get(id.index())?, |part| stack.push(part));
+            let entry = self.entry(id)?;
+            held.reached = held.reached.saturating_add(entry.size);
+            for_each_part(&entry.node, |part| stack.push(part));
         }
 
         Some(())
@@ -1405,7 +1417,7 @@ impl Types {
                 .enumerate()
                 .filter(|(_, reached)| **reached)
                 .fold(0usize, |n, (at, _)| {
-                    n.saturating_add(self.sizes.get(at).copied().unwrap_or(usize::MAX))
+                    n.saturating_add(self.entries.get(at).map_or(usize::MAX, |e| e.size))
                 }),
         )
     }
@@ -1426,7 +1438,7 @@ impl Types {
             }
 
             let mut ok = true;
-            for_each_part(self.nodes.get(at)?, |part| {
+            for_each_part(&self.entries.get(at)?.node, |part| {
                 if let Some(slot) = reach.get_mut(part.index()) {
                     *slot = true;
                 } else {
@@ -1455,7 +1467,7 @@ impl Types {
                 continue;
             }
 
-            let ty = match self.nodes.get(at)? {
+            let ty = match &self.entries.get(at)?.node {
                 TypeNode::Int => Type::int(),
                 TypeNode::Bool => Type::bool(),
                 TypeNode::String => Type::string(),

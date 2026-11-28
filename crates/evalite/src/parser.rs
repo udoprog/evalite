@@ -165,6 +165,33 @@ impl Parsed {
 ///
 /// Only input too long to parse at all, or a fault in evalite itself.
 pub(crate) fn parse_with(source: &str, options: &Options) -> Result<Parsed, Diagnostics> {
+    parse_in(source, options, &mut Scratch::default())
+}
+
+/// The parser's own stacks, kept from one parse to the next.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    frames: Vec<Frame>,
+    groups: Vec<Group>,
+}
+
+/// `vec` emptied, or a new one with room for `capacity` when it has no
+/// buffer to keep.
+pub(crate) fn emptied<T>(mut vec: Vec<T>, capacity: usize) -> Vec<T> {
+    if vec.capacity() == 0 {
+        return Vec::with_capacity(capacity);
+    }
+
+    vec.clear();
+    vec
+}
+
+/// [`parse_with`], with the stacks of `scratch`, which it gives back.
+pub(crate) fn parse_in(
+    source: &str,
+    options: &Options,
+    scratch: &mut Scratch,
+) -> Result<Parsed, Diagnostics> {
     if u32::try_from(source.len()).is_err() {
         return Err(Diagnostics::one(Diagnostic::new(
             span(0, 0),
@@ -189,6 +216,10 @@ pub(crate) fn parse_with(source: &str, options: &Options) -> Result<Parsed, Diag
         .map_err(internal)
         .map_err(Diagnostics::one)?;
 
+    let Scratch { frames, groups } = std::mem::take(scratch);
+    let frames = emptied(frames, (bounded / 16).clamp(4, 32));
+    let groups = emptied(groups, 4);
+
     let mut parser = Parser {
         lexer: Lexer::new(source),
         tree,
@@ -196,8 +227,8 @@ pub(crate) fn parse_with(source: &str, options: &Options) -> Result<Parsed, Diag
         rejected: false,
         reported: false,
         trivia: None,
-        frames: Vec::with_capacity((bounded / 16).clamp(4, 32)),
-        groups: Vec::with_capacity(4),
+        frames,
+        groups,
         parens: 0,
         brackets: 0,
         braces: 0,
@@ -209,7 +240,12 @@ pub(crate) fn parse_with(source: &str, options: &Options) -> Result<Parsed, Diag
         reporter: Reporter::default(),
     };
 
-    parser.run().map_err(Diagnostics::one)?;
+    let run = parser.run();
+    *scratch = Scratch {
+        frames: std::mem::take(&mut parser.frames),
+        groups: std::mem::take(&mut parser.groups),
+    };
+    run.map_err(Diagnostics::one)?;
 
     let tree = parser
         .tree

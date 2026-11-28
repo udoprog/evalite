@@ -186,9 +186,13 @@ pub(crate) fn methods_of<V: View>(ty: V) -> impl Iterator<Item = &'static Method
     METHODS.iter().filter(move |m| m.bind(ty).is_some())
 }
 
-/// The method `name` of a value of type `ty`.
+/// The method `name` of a value of type `ty`. Only the methods of that
+/// name are bound to `ty`.
 pub(crate) fn find<V: View>(ty: V, name: &str) -> Option<&'static MethodSig> {
-    methods_of(ty).find(|m| m.name == name)
+    METHODS
+        .iter()
+        .filter(|m| m.name == name)
+        .find(|m| m.bind(ty).is_some())
 }
 
 /// The names of the methods a value of type `ty` has, in name order.

@@ -442,10 +442,13 @@ fn whole_sheet(c: &mut Criterion) {
     let mut group = c.benchmark_group("sheet");
     group.throughput(Throughput::Elements(sources.len() as u64));
 
+    // A host compiles a sheet's values in a row, with one session.
+    let mut session = evalite::Session::new();
+
     group.bench_function("compile", |b| {
         b.iter(|| {
             for source in &sources {
-                black_box(evalite::compile(black_box(source), &env).unwrap());
+                black_box(session.compile(black_box(source), &env).unwrap());
             }
         })
     });

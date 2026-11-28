@@ -15,10 +15,10 @@ fn intern_finds_what_it_added() {
     let mut types = Types::new();
 
     let first = types.intern(&record(Type::int())).unwrap();
-    let len = types.nodes().len();
+    let len = types.len();
 
     assert_eq!(types.intern(&record(Type::int())), Some(first));
-    assert_eq!(types.nodes().len(), len);
+    assert_eq!(types.len(), len);
 
     let other = types.intern(&record(Type::bool())).unwrap();
     assert_ne!(first, other);
@@ -168,7 +168,7 @@ fn matches_compares_without_building() {
         }
     }
 
-    let past = TypeId(u32::try_from(types.nodes().len()).unwrap());
+    let past = TypeId(u32::try_from(types.len()).unwrap());
     assert!(!types.matches(past, &samples[0], &mut stack));
     assert!(stack.is_empty());
 }
@@ -206,7 +206,7 @@ fn copy_from_copies_and_caches_shared_types() {
         assert_eq!(dst.copy_from(&src, *src_id, &mut map), Some(copied));
     }
 
-    let past = TypeId(u32::try_from(src.nodes().len()).unwrap());
+    let past = TypeId(u32::try_from(src.len()).unwrap());
     assert_eq!(dst.copy_from(&src, past, &mut map), None);
 }
 

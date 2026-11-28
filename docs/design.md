@@ -586,7 +586,13 @@ program is made: building them was a fifth of `compile` and half of
 `from_bytes` on a sheet) and `constant_at`.
 
 It carries no source text. `DebugInfo` (a span per instruction) is optional,
-from `compile_debug`, and stored separately.
+from `compile_debug`, and stored separately; the other compiles record no
+spans.
+
+A `Session` keeps the buffers no program takes between compiles: the
+parser's frame and group stacks, and the compiler's work list, value stack,
+jumps, sibling slots and name maps. The tree's storage is syntree's and is
+not reused.
 
 ### 3.5 Verifier (`Program::verify`)
 
@@ -677,7 +683,9 @@ last, which keeps the stored encoding of the older variants.
     `FxBuildHasher` seeded from the table's random seed, serves ids, slots
     and tags: list, option and map nodes in `heads`, the verifier's
     `Model::ids` and `sorted`, and the compiler's
-    `global_types` and `declared`. It hashes a byte string's length first
+    `global_types` and `declared` (keyed by slot and by the address of an
+    environment's `Type`; a `Session` keeps them, with the seed of the
+    compile that first allocated them). It hashes a byte string's length first
     and packs its tail zero-padded, so leading NULs count.
   - It is not safe for chosen strings, whatever the seed: the multiplier is
     `1 mod 4`, so words differing only in bit 62 give states differing only
@@ -694,11 +702,12 @@ last, which keeps the stored encoding of the older variants.
   - The seed and keys make hashes differ between tables and processes. They
     are never stored and never used for identity outside one table. The
     layout fingerprint (section 7) is a separate, fixed FNV-1a hash.
-- **Per-node facts**, computed once when a node is added:
-  - `depths`: nesting, refused past `MAX_TYPE_DEPTH`;
-  - `sizes`: nodes with shared parts written out, saturating, refused past
+- **Per-node facts**, computed once when a node is added and kept beside
+  it in one `Entry` (one `Vec` for the table, not one per fact):
+  - `depth`: nesting, refused past `MAX_TYPE_DEPTH`;
+  - `size`: nodes with shared parts written out, saturating, refused past
     `MAX_TYPE_NODES`;
-  - `widths`: the words a value of the type takes where it is held
+  - `width`: the words a value of the type takes where it is held
     (section 5);
   - `offsets`: each record field's word offset, in name order, so
     `field_at` (the verifier's `Field` check) and `field_named` (the

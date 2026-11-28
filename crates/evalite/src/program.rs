@@ -397,7 +397,7 @@ impl Program {
     /// not do in practice.
     pub fn to_bytes(&self) -> Result<Vec<u8>, StoreError> {
         let stored = Stored {
-            types: self.types.nodes().to_vec(),
+            types: self.types.nodes().cloned().collect(),
             constants: self.constants.clone(),
             globals: self.globals.clone(),
             functions: self.functions.clone(),

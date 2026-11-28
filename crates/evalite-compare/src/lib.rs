@@ -186,11 +186,13 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// evalite: an [`evalite::Environment`] declaring every variable as an
-/// `Int`, a [`evalite::Globals`] store holding their values, set once, and
-/// a reused [`evalite::Machine`].
+/// `Int`, a [`evalite::Globals`] store holding their values, set once, a
+/// reused [`evalite::Session`] to compile with and a reused
+/// [`evalite::Machine`].
 pub struct Evalite {
     env: evalite::Environment,
     globals: evalite::Globals,
+    session: evalite::Session,
     machine: evalite::Machine,
 }
 
@@ -214,13 +216,17 @@ impl Evalite {
         Ok(Self {
             env,
             globals,
+            session: evalite::Session::new(),
             machine: evalite::Machine::new(evalite::Limits::new()),
         })
     }
 
     /// Compile: parse, type check and generate a verified program.
-    pub fn compile(&self, source: &str) -> Result<EvaliteProgram, Error> {
-        let program = evalite::compile(source, &self.env).map_err(|e| Error::new("evalite", e))?;
+    pub fn compile(&mut self, source: &str) -> Result<EvaliteProgram, Error> {
+        let program = self
+            .session
+            .compile(source, &self.env)
+            .map_err(|e| Error::new("evalite", e))?;
         Ok(EvaliteProgram { program })
     }
 
