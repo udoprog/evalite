@@ -7,7 +7,6 @@
 //! deeper than the list does and checks every value against the
 //! environment as [`Globals::set`] does.
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 use musli::{Decode, Encode};
@@ -16,7 +15,7 @@ use super::{Globals, GlobalsError};
 use crate::memory;
 use crate::message::{Fault, Invalid, Message, RunError};
 use crate::types::Kind;
-use crate::value::{Repr, key_order};
+use crate::value::{Record, Repr, key_order};
 use crate::{DEFAULT_GLOBALS, Environment, MAX_TYPE_DEPTH, Type, Value};
 
 /// The version of the stored form [`Globals::to_bytes`] writes. Format 2
@@ -513,7 +512,7 @@ enum Open {
     },
     Record {
         names: std::vec::IntoIter<String>,
-        fields: BTreeMap<String, Value>,
+        fields: Record,
     },
     Map {
         left: u64,
@@ -546,7 +545,7 @@ impl Open {
 
                 Self::Record {
                     names: names.into_iter(),
-                    fields: BTreeMap::new(),
+                    fields: Record::default(),
                 }
             }
             Part::Some => Self::Some,
@@ -613,7 +612,7 @@ pub(crate) fn from_parts(parts: Vec<Part>) -> Result<Value, RunError> {
             Part::None => Value::none(),
             Part::List(0) => Value(Repr::List(Vec::new())),
             Part::Map(0) => Value(Repr::Map(Vec::new())),
-            Part::Record(names) if names.is_empty() => Value(Repr::Record(BTreeMap::new())),
+            Part::Record(names) if names.is_empty() => Value(Repr::Record(Record::default())),
             part => {
                 if open.len() >= MAX_TYPE_DEPTH {
                     return Err(invalid(Invalid::ValueTooDeep));

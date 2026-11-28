@@ -78,6 +78,22 @@ between two and removed again, which moves the entries after it. Against
 them, `update/set_whole` is one update as a host without them makes it: the
 map rebuilt with one entry changed and set whole, timed per update.
 
+`scale/*` grows the store's values to find work that grows faster than
+they do, so each case's time per element should stay flat: `set_map`,
+`get_map` and `run_map` (a whole map of 1 000 to 100 000 records set, read
+back with `get`, and read back from a run), `push` (that many entries
+pushed onto a list from empty), `record_set`, `record_get` and
+`record_set_at` (a record of 16 to 1 024 fields set whole, read whole, and
+its last field set), and `globals_set` and `globals_load` (a store of 100
+to 10 000 globals made with every one set, and made then a program loaded
+into it).
+
+`edit_scale/*` is what the playground runs per keystroke, over a `long`
+source of 64, 1 000 and 4 000 terms (about 1 KB, 16 KB and 60 KB, under
+`DEFAULT_MAX_LEN`): `highlight`, `from_text`, `to_text`, `references`,
+`rewrite` (a rename), and `complete_value` and `complete_member` (the
+source with a hole parsed and completed, as a completion request does).
+
 ## Profiling
 
 There is no `perf` on the usual machine; callgrind works. Build with debug

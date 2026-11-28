@@ -104,7 +104,7 @@ fn binding(name: &str) -> (Value, usize) {
 /// even `i`, `pick()` is `true`.
 fn host(name: &str, args: Vec<Value>) -> Result<Value, String> {
     Ok(match (name, args.as_slice()) {
-        ("count", [Value(Repr::Record(t))]) => t["boxes"].clone(),
+        ("count", [Value(Repr::Record(t))]) => t.get("boxes").cloned().unwrap(),
         ("count", [Value(Repr::Record(_)), Value(Repr::Int(n))]) => Value::int(*n),
         ("boxes", [Value(Repr::Record(_))]) => Value::int(5),
         ("chart", [Value(Repr::Int(i)), Value(Repr::String(table))]) => {

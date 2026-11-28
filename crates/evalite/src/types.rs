@@ -505,8 +505,8 @@ pub(crate) struct Types {
     /// The words a value of each type takes where it is held.
     widths: Vec<usize>,
     /// The word offset of each field of each record, in name order, so a
-    /// field is found by offset or name in logarithmic time. Empty for
-    /// other types.
+    /// field is found by offset or name in logarithmic time, then the words
+    /// the fields take together. Empty for other types.
     offsets: Vec<Vec<usize>>,
     /// The ids of `Int`, `Bool` and `String`, found without hashing.
     leaves: [Option<TypeId>; 3],
@@ -856,6 +856,23 @@ impl Types {
         Some((n, *self.offsets.get(id.index())?.get(n)?, fields.get(n)?))
     }
 
+    /// The word offset of each field of the record `id`, in name order:
+    /// empty for any other type.
+    pub(crate) fn offsets(&self, id: TypeId) -> &[usize] {
+        let offsets = self.offsets.get(id.index()).map_or(&[][..], Vec::as_slice);
+        offsets.split_last().map_or(&[][..], |(_, fields)| fields)
+    }
+
+    /// The words the fields of the record `id` take, worked out when the
+    /// type was added; 0 for any other type.
+    pub(crate) fn record_len(&self, id: TypeId) -> usize {
+        self.offsets
+            .get(id.index())
+            .and_then(|offsets| offsets.last())
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// The words the fields of a record take.
     pub(crate) fn record_words(&self, fields: &[FieldNode]) -> usize {
         fields
@@ -945,7 +962,7 @@ impl Types {
 
         let offsets = match &node {
             TypeNode::Record(fields) => {
-                let mut offsets = Vec::with_capacity(fields.len());
+                let mut offsets = Vec::with_capacity(fields.len().saturating_add(1));
                 let mut at = 0usize;
 
                 for field in fields {
@@ -953,6 +970,7 @@ impl Types {
                     at = at.saturating_add(self.width(field.ty));
                 }
 
+                offsets.push(at);
                 offsets
             }
             _ => Vec::new(),

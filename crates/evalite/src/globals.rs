@@ -1331,7 +1331,7 @@ impl Globals {
             let node = types.get(ty).ok_or_else(|| fault(Fault::NoSuchType))?;
 
             let (seg, next, next_ty) = match (step, node) {
-                (StepRepr::Field(name), TypeNode::Record(fields)) => {
+                (StepRepr::Field(name), TypeNode::Record(_)) => {
                     let Some((n, offset, field)) = types.field_index(ty, name) else {
                         let step = PathStep::Field(cut(name));
                         return Err(off_path(Message::NoStep { ty, step }, global, &segs));
@@ -1339,7 +1339,7 @@ impl Globals {
 
                     let (start, len) = get(words, Some(at))?.as_reference()?;
 
-                    if len != types.record_words(fields) {
+                    if len != types.record_len(ty) {
                         return Err(fault(Fault::RecordWrongSize));
                     }
 
@@ -1823,7 +1823,7 @@ impl Heap {
                 TypeNode::Record(fields) => {
                     let (start, len) = word.as_reference()?;
 
-                    if len != types.record_words(fields) {
+                    if len != types.record_len(ty) {
                         return Err(fault(Fault::RecordWrongSize));
                     }
 

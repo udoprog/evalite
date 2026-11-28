@@ -1,10 +1,9 @@
 //! Values set in a store for programs to read, and given back by them.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
-use std::collections::btree_map;
 use std::fmt;
 use std::iter::FusedIterator;
+use std::slice;
 
 use crate::message::Found;
 use crate::types::is_field_name;
@@ -50,7 +49,7 @@ pub(crate) enum Repr {
     String(String),
     List(Vec<Value>),
     /// A record's fields by name.
-    Record(BTreeMap<String, Value>),
+    Record(Record),
     /// An absent `Option<T>`.
     None,
     /// A present `Option<T>`.
@@ -58,6 +57,103 @@ pub(crate) enum Repr {
     /// A map's entries, sorted by key with each key once: `Int`s, then
     /// `String`s, then any other keys, which fit no map, as given.
     Map(Vec<(Value, Value)>),
+}
+
+/// A record's fields, sorted by name with each name once: a value read
+/// from memory is built from its type's fields, which are in that order,
+/// without a tree node per record.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct Record(Vec<(String, Value)>);
+
+impl Record {
+    /// Fields already sorted by name with each name once, as a record
+    /// type's are.
+    pub(crate) fn from_sorted(fields: Vec<(String, Value)>) -> Self {
+        Self(fields)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn position(&self, name: &str) -> Result<usize, usize> {
+        self.0.binary_search_by(|(n, _)| n.as_str().cmp(name))
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&Value> {
+        let n = self.position(name).ok()?;
+        self.0.get(n).map(|(_, v)| v)
+    }
+
+    pub(crate) fn contains_key(&self, name: &str) -> bool {
+        self.position(name).is_ok()
+    }
+
+    /// Set the field `name`, keeping the order: appending when it sorts
+    /// last, as fields read in name order do.
+    pub(crate) fn insert(&mut self, name: String, value: Value) {
+        if self.0.last().is_none_or(|(last, _)| *last < name) {
+            self.0.push((name, value));
+            return;
+        }
+
+        match self.position(&name) {
+            Ok(n) => {
+                if let Some(field) = self.0.get_mut(n) {
+                    field.1 = value;
+                }
+            }
+            Err(n) => self.0.insert(n, (name, value)),
+        }
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str, &Value) -> bool) {
+        self.0.retain(|(n, v)| keep(n, v));
+    }
+
+    pub(crate) fn iter(&self) -> slice::Iter<'_, (String, Value)> {
+        self.0.iter()
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&str, &mut Value)> {
+        self.0.iter_mut().map(|(n, v)| (n.as_str(), v))
+    }
+
+    pub(crate) fn keys(&self) -> impl DoubleEndedIterator<Item = &String> {
+        self.0.iter().map(|(n, _)| n)
+    }
+
+    pub(crate) fn values(&self) -> impl DoubleEndedIterator<Item = &Value> {
+        self.0.iter().map(|(_, v)| v)
+    }
+}
+
+impl FromIterator<(String, Value)> for Record {
+    /// Sorted by name; of a name given twice the last is kept.
+    fn from_iter<I: IntoIterator<Item = (String, Value)>>(iter: I) -> Self {
+        let mut fields = iter.into_iter().collect::<Vec<_>>();
+        // Stable, so of a name given twice the last is last.
+        fields.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+        let mut kept = Vec::<(String, Value)>::with_capacity(fields.len());
+
+        for (name, value) in fields {
+            match kept.last_mut() {
+                Some(last) if last.0 == name => last.1 = value,
+                _ => kept.push((name, value)),
+            }
+        }
+
+        Self(kept)
+    }
+}
+
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(self.0.iter().map(|(n, v)| (n, v)))
+            .finish()
+    }
 }
 
 /// The order of map keys: `Int`s by value, then `String`s by their bytes,
@@ -450,7 +546,7 @@ impl Value {
 /// ```
 #[derive(Debug, Clone)]
 pub struct Fields<'a> {
-    iter: btree_map::Iter<'a, String, Value>,
+    iter: slice::Iter<'a, (String, Value)>,
 }
 
 impl<'a> Iterator for Fields<'a> {
@@ -458,7 +554,7 @@ impl<'a> Iterator for Fields<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let (name, value) = self.iter.next()?;
-        Some((name, value))
+        Some((name.as_str(), value))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -469,7 +565,7 @@ impl<'a> Iterator for Fields<'a> {
 impl DoubleEndedIterator for Fields<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
         let (name, value) = self.iter.next_back()?;
-        Some((name, value))
+        Some((name.as_str(), value))
     }
 }
 

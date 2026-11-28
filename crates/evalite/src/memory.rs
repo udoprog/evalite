@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 
 use crate::message::{Fault, Found, Key, Message, Root, RunError, Seg};
 use crate::types::{TypeId, TypeNode, Types};
-use crate::value::{Repr, Value, key_order};
+use crate::value::{Record, Repr, Value, key_order};
 use crate::word::Word;
 
 /// Memory values are read from.
@@ -404,7 +404,7 @@ fn walk<T: Trail>(
                 if fields.len() == map.len()
                     && fields.iter().zip(map.keys()).all(|(f, k)| f.name == *k) =>
             {
-                let words = types.record_words(fields);
+                let words = types.record_len(ty);
                 blocks.block(words);
                 total = total.saturating_add(words);
                 work.reserve(fields.len());
@@ -431,7 +431,7 @@ fn walk<T: Trail>(
                     },
                     (None, true) => Found::RecordWithExtra,
                     (None, false) => {
-                        let words = types.record_words(fields);
+                        let words = types.record_len(ty);
                         blocks.block(words);
                         total = total.saturating_add(words);
                         work.reserve(fields.len());
@@ -561,7 +561,7 @@ pub(crate) fn write(
                 Word::reference(at, entries.len())?
             }
             (TypeNode::Record(fields), Repr::Record(map)) => {
-                let n = types.record_words(fields);
+                let n = types.record_len(ty);
                 let at = words.alloc(n)?;
 
                 let mut entries = map.iter();
@@ -652,6 +652,8 @@ pub(crate) fn read(
                         fuel.spend(len.saturating_mul(width))?;
                         inside(words, start, len.checked_mul(width))?;
                         steps.push(Read::List(len));
+                        steps.reserve(len);
+                        out.reserve(len);
 
                         for n in (0..len).rev() {
                             let at = n.saturating_mul(width).saturating_add(start);
@@ -664,6 +666,9 @@ pub(crate) fn read(
                         fuel.spend(len.saturating_mul(stride))?;
                         inside(words, start, len.checked_mul(stride))?;
                         steps.push(Read::Map(len));
+                        let parts = len.saturating_mul(2);
+                        steps.reserve(parts);
+                        out.reserve(parts);
 
                         for n in (0..len).rev() {
                             let at = n.saturating_mul(stride).saturating_add(start);
@@ -674,21 +679,17 @@ pub(crate) fn read(
                     TypeNode::Record(fields) => {
                         let (start, len) = word.as_reference()?;
 
-                        if len != types.record_words(fields) {
+                        if len != types.record_len(ty) {
                             return Err(fault(Fault::RecordWrongSize));
                         }
 
                         fuel.spend(len)?;
                         inside(words, start, Some(len))?;
                         steps.push(Read::Record(ty));
+                        steps.reserve(fields.len());
 
-                        for (offset, field) in types
-                            .field_offsets(fields)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                        {
-                            steps.push(Read::Visit(start.saturating_add(offset), field.ty));
+                        for (field, offset) in fields.iter().zip(types.offsets(ty)).rev() {
+                            steps.push(Read::Visit(start.saturating_add(*offset), field.ty));
                         }
                     }
                 }
@@ -706,12 +707,14 @@ pub(crate) fn read(
                     .checked_mul(2)
                     .and_then(|parts| out.len().checked_sub(parts))
                     .ok_or_else(|| fault(Fault::MapLostEntries))?;
-                let mut parts = out.split_off(at).into_iter();
+                let mut parts = out.drain(at..);
                 let mut entries = Vec::with_capacity(n);
 
                 while let (Some(key), Some(value)) = (parts.next(), parts.next()) {
                     entries.push((key, value));
                 }
+
+                drop(parts);
 
                 // Written in key order, so read back in it.
                 out.push(Value(Repr::Map(entries)));
@@ -725,11 +728,14 @@ pub(crate) fn read(
                     .len()
                     .checked_sub(fields.len())
                     .ok_or_else(|| fault(Fault::RecordLostFields))?;
-                let values = out.split_off(at);
+                // The type's fields are sorted by name, each once.
+                let record = fields
+                    .iter()
+                    .map(|f| f.name.clone())
+                    .zip(out.drain(at..))
+                    .collect();
 
-                out.push(Value(Repr::Record(
-                    fields.iter().map(|f| f.name.clone()).zip(values).collect(),
-                )));
+                out.push(Value(Repr::Record(Record::from_sorted(record))));
             }
             Read::Some => {
                 let value = out.pop().ok_or_else(|| fault(Fault::OptionLostValue))?;
@@ -846,7 +852,7 @@ pub(crate) fn each_block(
             TypeNode::Record(fields) => {
                 let (start, len) = word.as_reference()?;
 
-                if len != types.record_words(fields) {
+                if len != types.record_len(ty) {
                     return Err(fault(Fault::RecordWrongSize));
                 }
 

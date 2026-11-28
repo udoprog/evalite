@@ -672,6 +672,212 @@ fn editing(c: &mut Criterion) {
     group.finish();
 }
 
+/// The sizes `scale/*` grows a value or a source through, to find work that
+/// grows faster than they do: each case's time over its throughput should
+/// stay flat.
+const SIZES: [usize; 3] = [1_000, 10_000, 100_000];
+
+/// A map of `n` entries of a two-field record, by `Int` key.
+fn record_map(n: usize, shift: i64) -> Value {
+    Value::map((0..n as i64).map(|k| {
+        let entry = Value::record([
+            ("dice", Value::int((k + shift) % 5)),
+            ("rank", Value::int(k % 3)),
+        ]);
+        (Value::int(k), entry)
+    }))
+}
+
+/// The store and values at scale: large maps and records, many globals.
+fn scale(c: &mut Criterion) {
+    let mut env = Environment::new();
+    let entry = Type::record([("dice", Type::int()), ("rank", Type::int())]);
+    env.value("catalog", Type::map(Type::int(), entry)).unwrap();
+
+    let mut group = c.benchmark_group("scale");
+    group.sample_size(10);
+
+    for n in SIZES {
+        let maps = [record_map(n, 0), record_map(n, 1)];
+        let mut globals = Globals::new(&env);
+        globals.set("catalog", &maps[0]).unwrap();
+        group.throughput(Throughput::Elements(n as u64));
+
+        // A whole map set over one of the same size, as a host syncing a
+        // sheet does.
+        group.bench_function(BenchmarkId::new("set_map", n), |b| {
+            let mut i = 0;
+
+            b.iter(|| {
+                i += 1;
+                globals.set("catalog", &maps[i % 2]).unwrap();
+            })
+        });
+
+        group.bench_function(BenchmarkId::new("get_map", n), |b| {
+            b.iter(|| black_box(globals.get("catalog").unwrap()))
+        });
+
+        // Reading a whole map from a run.
+        let program = evalite::compile("catalog", &env).unwrap();
+        let mut machine = Machine::new(Limits::new().fuel(u64::MAX));
+
+        group.bench_function(BenchmarkId::new("run_map", n), |b| {
+            b.iter(|| {
+                let run = machine.load(&program, &globals).unwrap();
+                black_box(run.run().unwrap())
+            })
+        });
+
+        // Pushing every entry onto a list from empty.
+        let mut list_env = Environment::new();
+        list_env.value("log", Type::list(Type::int())).unwrap();
+        let mut log = Globals::new(&list_env);
+
+        group.bench_function(BenchmarkId::new("push", n), |b| {
+            b.iter(|| {
+                log.set("log", &Value::list([])).unwrap();
+
+                for k in 0..n as i64 {
+                    log.push(&Path::value("log"), &Value::int(k)).unwrap();
+                }
+            })
+        });
+    }
+
+    // A record of many fields: set whole, one field set, one read.
+    for n in [16usize, 256, 1024] {
+        let mut env = Environment::new();
+        let names = (0..n).map(|k| format!("f{k:04}")).collect::<Vec<_>>();
+        env.value(
+            "wide",
+            Type::record(names.iter().map(|f| (f.as_str(), Type::int()))),
+        )
+        .unwrap();
+        let value = Value::record(names.iter().map(|f| (f.as_str(), Value::int(1))));
+        let mut globals = Globals::new(&env);
+        globals.set("wide", &value).unwrap();
+        let last = Path::value("wide").field(names[n - 1].clone());
+        group.throughput(Throughput::Elements(n as u64));
+
+        group.bench_function(BenchmarkId::new("record_set", n), |b| {
+            b.iter(|| globals.set("wide", black_box(&value)).unwrap())
+        });
+
+        group.bench_function(BenchmarkId::new("record_get", n), |b| {
+            b.iter(|| black_box(globals.get("wide").unwrap()))
+        });
+
+        group.throughput(Throughput::Elements(1));
+
+        group.bench_function(BenchmarkId::new("record_set_at", n), |b| {
+            b.iter(|| globals.set_at(black_box(&last), &Value::int(2)).unwrap())
+        });
+    }
+
+    // Many globals: a store made and every value set, then one program
+    // reading one of them loaded into a new store, as a host making a
+    // store per sheet does.
+    for n in [100usize, 1_000, 10_000] {
+        let mut env = Environment::new();
+        let names = (0..n).map(|k| format!("g{k}")).collect::<Vec<_>>();
+
+        for name in &names {
+            env.value(name, Type::int()).unwrap();
+        }
+
+        group.throughput(Throughput::Elements(n as u64));
+
+        group.bench_function(BenchmarkId::new("globals_set", n), |b| {
+            b.iter(|| {
+                let mut globals = Globals::new(&env);
+
+                for (k, name) in names.iter().enumerate() {
+                    globals.set(name, &Value::int(k as i64)).unwrap();
+                }
+
+                black_box(globals)
+            })
+        });
+
+        let program = evalite::compile(&format!("{} + 1", names[n / 2]), &env).unwrap();
+        let mut machine = Machine::new(Limits::new());
+
+        group.bench_function(BenchmarkId::new("globals_load", n), |b| {
+            b.iter(|| {
+                let globals = Globals::new(&env);
+                black_box(machine.load(&program, &globals).is_ok())
+            })
+        });
+    }
+
+    group.finish();
+}
+
+/// An editor at keystroke rate over sources of growing length: each
+/// analysis the playground runs per keystroke, of the whole source.
+fn editing_scale(c: &mut Criterion) {
+    let env = env();
+    let options = evalite::Options::new();
+    let mut group = c.benchmark_group("edit_scale");
+    group.sample_size(20);
+
+    for terms in [64usize, 1_000, 4_000] {
+        let source = long(terms);
+        assert!(source.len() <= evalite::DEFAULT_MAX_LEN, "{}", source.len());
+        let holed = format!("{source} + _");
+        let member = format!("{source} + specialties._");
+        group.throughput(Throughput::Bytes(source.len() as u64));
+
+        group.bench_function(BenchmarkId::new("highlight", terms), |b| {
+            b.iter(|| black_box(evalite::highlight::highlight(black_box(&source)).count()))
+        });
+
+        group.bench_function(BenchmarkId::new("from_text", terms), |b| {
+            b.iter(|| black_box(Structure::from_text(black_box(&source)).unwrap()))
+        });
+
+        group.bench_function(BenchmarkId::new("references", terms), |b| {
+            b.iter(|| black_box(evalite::references(black_box(&source), &env, &options).unwrap()))
+        });
+
+        let rename = evalite::Rewrite::new(Path::value("strength"), Path::value("might"));
+
+        group.bench_function(BenchmarkId::new("rewrite", terms), |b| {
+            b.iter(|| {
+                black_box(evalite::rewrite(black_box(&source), &env, &rename, &options).unwrap())
+            })
+        });
+
+        let int = Type::int();
+
+        // A keystroke's completion: the text parsed into a structure with
+        // its hole, then completed.
+        group.bench_function(BenchmarkId::new("complete_value", terms), |b| {
+            b.iter(|| {
+                let s = Structure::from_text(black_box(&holed)).unwrap();
+                let hole = *s.holes().last().unwrap();
+                black_box(s.complete(&env, hole, Some(&int)).unwrap())
+            })
+        });
+
+        group.bench_function(BenchmarkId::new("complete_member", terms), |b| {
+            b.iter(|| {
+                let s = Structure::from_text(black_box(&member)).unwrap();
+                let hole = *s.holes().last().unwrap();
+                black_box(s.complete(&env, hole, Some(&int)).unwrap())
+            })
+        });
+
+        group.bench_function(BenchmarkId::new("to_text", terms), |b| {
+            let s = Structure::from_text(&source).unwrap();
+            b.iter(|| black_box(s.to_text()))
+        });
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     stages,
@@ -679,6 +885,8 @@ criterion_group!(
     whole_sheet,
     characterize,
     update,
-    editing
+    editing,
+    scale,
+    editing_scale
 );
 criterion_main!(benches);

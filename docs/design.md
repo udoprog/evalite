@@ -702,7 +702,9 @@ last, which keeps the stored encoding of the older variants.
     (section 5);
   - `offsets`: each record field's word offset, in name order, so
     `field_at` (the verifier's `Field` check) and `field_named` (the
-    compiler's field access) are binary searches, not scans of the fields.
+    compiler's field access) are binary searches, not scans of the fields,
+    then the words the fields take together (`record_len`), so a walk
+    checks a record's size in O(1) however wide it is.
 - **Back to `Type`.** `to_type`/`to_types` build `Type` trees from the leaves
   up over the ids reached (`reach`), each reached id once. `reached_size`
   gives what such a build holds, which the verifier bounds for globals.
@@ -905,6 +907,14 @@ run past its fuel stops without doing the work: without it, a store value
 of up to 2^32 words could be read by a single step (a 500k-entry map passed
 200 times took seconds on 599 steps). `Globals::get` reads with
 `Fuel::UNLIMITED`, as it is bounded by the value the host set.
+
+A record `Value` holds its fields as a `Vec` sorted by name, each name
+once (`value::Record`), found by binary search. A read builds it from the
+record type's fields, which are in that order, so it allocates one vector
+per record rather than a B-tree node: reading a map of two-field records
+back took a third less time at 10 000 entries and half at 100 000 once
+records stopped being `BTreeMap`s, most of the difference malloc and
+free (`scale/get_map`).
 
 Running out is a run error. There are no backward jumps, so even without
 fuel a run is bounded by its code length. Fuel bounds the work per run that
