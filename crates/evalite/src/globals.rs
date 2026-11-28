@@ -14,7 +14,7 @@ use crate::references::StepRepr;
 use crate::types::{TypeId, TypeNode, Types};
 use crate::value::Repr;
 use crate::word::Word;
-use crate::{Environment, Path, Program, ReferenceKind, Type, Value};
+use crate::{Environment, Path, Program, ReferenceKind, Type, Value, ValueRef};
 
 #[path = "persist.rs"]
 pub(crate) mod persist;
@@ -405,36 +405,21 @@ impl Globals {
             global, at, ty: id, ..
         } = *place;
 
-        memory::measure_at(types, value, id, Root::Global(global), &place.segs)?;
-        let sizes = memory::parts(types, value, id)?;
+        let mut sizes = Vec::new();
+        memory::measure_parts(
+            types,
+            value,
+            id,
+            Root::Global(global),
+            || place.segs.clone(),
+            &mut sizes,
+        )?;
 
-        let old = if held {
-            memory::blocks(&self.heap, types, at, id)?
+        // A value without parts, such as an `Int`, is written in place.
+        let (at, pool) = if sizes.is_empty() && !may_have_parts(types, id) {
+            (at, Pool::empty(self.heap.words.len()))
         } else {
-            Vec::new()
-        };
-
-        // The old parts are freed and the new ones' blocks taken before a
-        // word is written, so a value that does not fit is undone and
-        // leaves the store as it was.
-        let mut plan = Plan::default();
-        let reclaims = !old.is_empty();
-
-        for (start, words) in old {
-            self.heap.give(&mut plan, start, words);
-        }
-
-        let pool = self.heap.take_all(&mut plan, sizes);
-
-        let (at, pool) = match self.heap.settle(plan) {
-            Ok(()) => (at, pool),
-            // Freed blocks are not merged, so the old parts may not hold
-            // the new ones though the store would: compact with them last
-            // and take their words.
-            Err(error) if error.is_too_large() && reclaims => {
-                self.reclaim(at, value, id).unwrap_or(Err(error))?
-            }
-            Err(error) => return Err(error),
+            self.plan_parts(at, id, held, &mut sizes)?
         };
 
         let types = &self.layout.types;
@@ -458,7 +443,49 @@ impl Globals {
         written
     }
 
-    /// Take blocks for the parts of `value`, of type `ty`, to replace the
+    /// Free the parts of the value of type `id` whose word is at `at`, when
+    /// `held`, and take blocks of `sizes` for the new one's, giving where
+    /// its word is then and the blocks.
+    fn plan_parts(
+        &mut self,
+        at: usize,
+        id: TypeId,
+        held: bool,
+        sizes: &mut [usize],
+    ) -> Result<(usize, Pool), RunError> {
+        let types = &self.layout.types;
+
+        let old = if held {
+            memory::blocks(&self.heap, types, at, id)?
+        } else {
+            Vec::new()
+        };
+
+        // The old parts are freed and the new ones' blocks taken before a
+        // word is written, so a value that does not fit is undone and
+        // leaves the store as it was.
+        let mut plan = Plan::default();
+        let reclaims = !old.is_empty();
+
+        for (start, words) in old {
+            self.heap.give(&mut plan, start, words);
+        }
+
+        let pool = self.heap.take_all(&mut plan, sizes);
+
+        match self.heap.settle(plan) {
+            Ok(()) => Ok((at, pool)),
+            // Freed blocks are not merged, so the old parts may not hold
+            // the new ones though the store would: compact with them last
+            // and take their words.
+            Err(error) if error.is_too_large() && reclaims => {
+                self.reclaim(at, sizes).unwrap_or(Err(error))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Take blocks of `sizes`, for the parts of a value to replace the
     /// value whose word is at `at`, in place of its own, when
     /// [`replace`](Self::replace) found they do not fit: compact the store
     /// with that value's parts last, so they end the heap, and take the
@@ -472,13 +499,8 @@ impl Globals {
     fn reclaim(
         &mut self,
         at: usize,
-        value: &Value,
-        ty: TypeId,
+        sizes: &mut [usize],
     ) -> Option<Result<(usize, Pool), RunError>> {
-        let sizes = match memory::parts(&self.layout.types, value, ty) {
-            Ok(sizes) => sizes,
-            Err(error) => return Some(Err(error)),
-        };
         let roots = self.roots();
         let (words, tail) = self
             .heap
@@ -532,6 +554,25 @@ impl Globals {
 
         let mut fuel = memory::Fuel::UNLIMITED;
         memory::read(&self.heap, &self.layout.types, at, held.id?, &mut fuel).ok()
+    }
+
+    /// The value `name` read in place, or `None` when it is not declared
+    /// or not set: a [`ValueRef`] reads only the parts asked for, where
+    /// [`get`](Self::get) builds the whole value.
+    pub fn get_ref(&self, name: &str) -> Option<ValueRef<'_>> {
+        let (_, held) = self.held(name)?;
+        let at = usize::try_from(held.at).ok()?;
+
+        if !self.set.get(at).copied().unwrap_or(false) {
+            return None;
+        }
+
+        Some(ValueRef::new(
+            &self.heap.words,
+            &self.layout.types,
+            at,
+            held.id?,
+        ))
     }
 
     /// Set the part at `path` of a value already set to `value`, replacing
@@ -1031,10 +1072,19 @@ impl Globals {
         let mut sizes = Vec::new();
 
         for (value, ty, seg) in parts {
-            let mut segs = place.segs.clone();
-            segs.push(seg.clone());
-            memory::measure_at(types, value, *ty, Root::Global(place.global), &segs)?;
-            sizes.extend(memory::parts(types, value, *ty)?);
+            let segs = || {
+                let mut segs = place.segs.clone();
+                segs.push(seg.clone());
+                segs
+            };
+            memory::measure_parts(
+                types,
+                value,
+                *ty,
+                Root::Global(place.global),
+                segs,
+                &mut sizes,
+            )?;
         }
 
         // Refused as a set refuses a list or map too long for a reference,
@@ -1068,7 +1118,7 @@ impl Globals {
             (new_cap, block)
         });
 
-        let pool = self.heap.take_all(&mut plan, sizes);
+        let pool = self.heap.take_all(&mut plan, &mut sizes);
         self.heap.settle(plan)?;
 
         let before = n
@@ -1620,21 +1670,7 @@ impl Heap {
     /// the heap's end, where it is taken only when `plan` is
     /// [`settle`](Self::settle)d. A log per size of free blocks.
     fn take(&mut self, plan: &mut Plan, n: usize) -> usize {
-        let fit = self.free.range_mut(n..).next().map(|(size, starts)| {
-            let start = starts.pop();
-            (*size, start, starts.is_empty())
-        });
-
-        if let Some((size, Some(start), empty)) = fit {
-            if empty {
-                self.free.remove(&size);
-            }
-
-            self.free_words = self.free_words.saturating_sub(size);
-            plan.changes.push(Change::Took(size, start));
-            // Both inside the block, so neither overflows.
-            let rest = start.saturating_add(n);
-            self.give(plan, rest, size.saturating_sub(n));
+        if let Some(start) = self.take_free(plan, n) {
             return start;
         }
 
@@ -1645,18 +1681,54 @@ impl Heap {
         at
     }
 
-    /// Take a block of each of `sizes` as part of `plan`, the largest
-    /// first, so that smaller ones take what they leave.
-    fn take_all(&mut self, plan: &mut Plan, mut sizes: Vec<usize>) -> Pool {
-        sizes.sort_unstable_by(|a, b| b.cmp(a));
-        let mut pool = Pool::new();
+    /// The free block of the smallest size that holds `n` words, taken as
+    /// part of `plan`, what it leaves freed. A log per size of free blocks.
+    fn take_free(&mut self, plan: &mut Plan, n: usize) -> Option<usize> {
+        let (size, starts) = self.free.range_mut(n..).next()?;
+        let size = *size;
+        let start = starts.pop()?;
 
-        for n in sizes {
-            let at = self.take(plan, n);
-            pool.entry(n).or_default().push(at);
+        if starts.is_empty() {
+            self.free.remove(&size);
         }
 
-        pool
+        self.free_words = self.free_words.saturating_sub(size);
+        plan.changes.push(Change::Took(size, start));
+        // Both inside the block, so neither overflows.
+        let rest = start.saturating_add(n);
+        self.give(plan, rest, size.saturating_sub(n));
+        Some(start)
+    }
+
+    /// Take a block of each of `sizes` as part of `plan`: free ones, the
+    /// largest first so that smaller ones take what they leave, and those
+    /// none holds as one region past the heap's end, which the write hands
+    /// out in order.
+    fn take_all(&mut self, plan: &mut Plan, sizes: &mut [usize]) -> Pool {
+        let next = self.words.len().saturating_add(plan.past);
+        let mut sized = BTreeMap::new();
+        let mut past = 0usize;
+
+        if self.free.is_empty() {
+            past = sizes.iter().fold(0usize, |sum, n| sum.saturating_add(*n));
+        } else {
+            sizes.sort_unstable_by(|a, b| b.cmp(a));
+
+            for &n in sizes.iter() {
+                match self.take_free(plan, n) {
+                    Some(at) => sized.entry(n).or_insert_with(Vec::new).push(at),
+                    None => past = past.saturating_add(n),
+                }
+            }
+        }
+
+        plan.past = plan.past.saturating_add(past);
+
+        Pool {
+            sized,
+            next,
+            end: next.saturating_add(past),
+        }
     }
 
     /// Keep `plan` when what it takes past the heap's end fits in the words
@@ -1928,9 +2000,41 @@ struct Tail {
     start: usize,
 }
 
-/// The blocks a [`Plan`] took for the parts of values, by their size in
-/// words, for the write of those values to take.
-type Pool = BTreeMap<usize, Vec<usize>>;
+/// The blocks a [`Plan`] took for the parts of values, for the write of
+/// those values to take.
+struct Pool {
+    /// Free blocks, by their size in words.
+    sized: BTreeMap<usize, Vec<usize>>,
+    /// The words from `next` to `end`, past what was the heap's end, for
+    /// the blocks no free one held. A block of a size `sized` has none
+    /// left of is taken from here, so the write's blocks, being those the
+    /// plan was made for, take exactly these words.
+    next: usize,
+    end: usize,
+}
+
+impl Pool {
+    /// No blocks, for a value without parts.
+    fn empty(end: usize) -> Self {
+        Self {
+            sized: BTreeMap::new(),
+            next: end,
+            end,
+        }
+    }
+
+    /// A block of `n` words.
+    fn take(&mut self, n: usize) -> Option<usize> {
+        if let Some(at) = self.sized.get_mut(&n).and_then(Vec::pop) {
+            return Some(at);
+        }
+
+        let end = self.next.checked_add(n).filter(|end| *end <= self.end)?;
+        let at = self.next;
+        self.next = end;
+        Some(at)
+    }
+}
 
 /// The changes an operation makes to a store's free blocks, made before it
 /// writes a word, so that one which does not fit is undone and leaves the
@@ -1959,11 +2063,14 @@ impl Planned<'_> {
     /// Free the blocks the write did not take, which it takes all of but
     /// for a fault, so none is lost.
     fn finish(self) {
-        for (words, starts) in self.pool {
+        for (words, starts) in self.pool.sized {
             for start in starts {
                 self.heap.free(start, words);
             }
         }
+
+        let rest = self.pool.end.saturating_sub(self.pool.next);
+        self.heap.free(self.pool.next, rest);
     }
 }
 
@@ -1990,8 +2097,7 @@ impl WordsMut for Planned<'_> {
         }
 
         self.pool
-            .get_mut(&n)
-            .and_then(Vec::pop)
+            .take(n)
             .ok_or_else(|| fault(Fault::StorePastLimit))
     }
 
@@ -2004,6 +2110,21 @@ impl WordsMut for Planned<'_> {
         let block = self.alloc(n)?;
         self.heap.header(block, len)
     }
+}
+
+/// Whether a value of type `ty` may have parts in the heap: not an `Int`, a
+/// `Bool` nor an option of one. `true` for a chain of options past
+/// [`MAX_TYPE_DEPTH`](crate::MAX_TYPE_DEPTH), which no table holds.
+fn may_have_parts(types: &Types, mut ty: TypeId) -> bool {
+    for _ in 0..=crate::MAX_TYPE_DEPTH {
+        match types.get(ty) {
+            Some(TypeNode::Int | TypeNode::Bool) => return false,
+            Some(TypeNode::Option(inner)) => ty = *inner,
+            _ => return true,
+        }
+    }
+
+    true
 }
 
 /// Whether a value of type `ty` may have parts, for a walk to visit.

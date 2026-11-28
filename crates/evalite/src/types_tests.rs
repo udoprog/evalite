@@ -40,7 +40,7 @@ fn add_and_intern_agree() {
     let mut types = Types::new();
     let int = types.add(TypeNode::Int).unwrap();
     let node = TypeNode::Record(vec![FieldNode {
-        name: "a".to_owned(),
+        name: "a".into(),
         ty: int,
     }]);
 
@@ -289,7 +289,7 @@ fn records_with_crafted_names_keep_chains_short() {
 
     for name in &names {
         let fields = vec![FieldNode {
-            name: name.clone(),
+            name: name.as_str().into(),
             ty: int,
         }];
         types.add(TypeNode::Record(fields)).unwrap();

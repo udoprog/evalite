@@ -1847,7 +1847,7 @@ fn tampered_programs() {
 
                     for _ in 0..20 {
                         s.types.push(TypeNode::Record(vec![FieldNode {
-                            name: format!("c{chain}"),
+                            name: format!("c{chain}").into(),
                             ty: part,
                         }]));
                         part = TypeId(next);
@@ -2027,7 +2027,7 @@ fn functions_types_are_bounded_together() {
 
     for n in 0..TYPES {
         small.types.push(TypeNode::Record(vec![FieldNode {
-            name: format!("f{n}"),
+            name: format!("f{n}").into(),
             ty: int,
         }]));
     }
@@ -2475,7 +2475,7 @@ fn field_node_ids() {
     assert_eq!(
         fields
             .iter()
-            .map(|FieldNode { name, .. }| name.as_str())
+            .map(|FieldNode { name, .. }| &**name)
             .collect::<Vec<_>>(),
         ["athletics", "brawl"]
     );

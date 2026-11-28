@@ -81,7 +81,9 @@ map rebuilt with one entry changed and set whole, timed per update.
 `scale/*` grows the store's values to find work that grows faster than
 they do, so each case's time per element should stay flat: `set_map`,
 `get_map` and `run_map` (a whole map of 1 000 to 100 000 records set, read
-back with `get`, and read back from a run), `push` (that many entries
+back with `get`, and read back from a run), `view_sum` (every record's
+field summed through `get_ref`, against `get_map`), `get_at_key` and
+`view_key` (one record's field by `get_at` and through `get_ref`), `push` (that many entries
 pushed onto a list from empty), `record_set`, `record_get` and
 `record_set_at` (a record of 16 to 1 024 fields set whole, read whole, and
 its last field set), and `globals_set` and `globals_load` (a store of 100

@@ -852,7 +852,7 @@ impl Structure {
         // lists indexed by an `Int`.
         let mut steps_up = Vec::new();
         let mut steps = 0usize;
-        let limit = self.post_order().len();
+        let limit = self.node_count();
 
         let want = loop {
             steps = steps.saturating_add(1);

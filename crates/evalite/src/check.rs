@@ -2,6 +2,7 @@
 //! that gives every expression its type and emits its code.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use syntree::{Element, Span};
 
@@ -2160,7 +2161,7 @@ impl<'a> Compiler<'a> {
                 at,
                 ErrorKind::UnknownField {
                     field: name.to_owned(),
-                    fields: fields.iter().map(|f| f.name.clone()).collect(),
+                    fields: fields.iter().map(|f| f.name.to_string()).collect(),
                 },
             ));
         };
@@ -2626,7 +2627,10 @@ impl<'a> Compiler<'a> {
         let fields = names
             .into_iter()
             .zip(values)
-            .map(|((name, _), value)| FieldNode { name, ty: value.ty })
+            .map(|((name, _), value)| FieldNode {
+                name: Arc::from(name),
+                ty: value.ty,
+            })
             .collect();
 
         let ty = self.node(TypeNode::Record(fields), span)?;
@@ -2648,16 +2652,16 @@ impl<'a> Compiler<'a> {
         let mut want_fields = expected.iter().peekable();
 
         for (name, at) in names {
-            while let Some(field) = want_fields.next_if(|f| f.name.as_str() < name.as_str()) {
-                missing.push(field.name.clone());
+            while let Some(field) = want_fields.next_if(|f| *f.name < **name) {
+                missing.push(field.name.to_string());
             }
 
-            if want_fields.next_if(|f| f.name == *name).is_none() {
+            if want_fields.next_if(|f| *f.name == **name).is_none() {
                 extra.push((name.clone(), *at));
             }
         }
 
-        missing.extend(want_fields.map(|f| f.name.clone()));
+        missing.extend(want_fields.map(|f| f.name.to_string()));
 
         if extra.is_empty() && missing.is_empty() {
             return true;

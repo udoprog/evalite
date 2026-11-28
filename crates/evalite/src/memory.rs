@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 
 use crate::message::{Fault, Found, Key, Message, Root, RunError, Seg};
 use crate::types::{TypeId, TypeNode, Types};
-use crate::value::{Record, Repr, Value, key_order};
+use crate::value::{Name, Record, Repr, Value, key_order};
 use crate::word::Word;
 
 /// Memory values are read from.
@@ -21,6 +21,17 @@ pub(crate) trait Words {
 
     /// One past the last word that may be read.
     fn end(&self) -> usize;
+}
+
+impl Words for [Word] {
+    #[inline]
+    fn word(&self, at: usize) -> Option<Word> {
+        self.get(at).copied()
+    }
+
+    fn end(&self) -> usize {
+        self.len()
+    }
 }
 
 /// Memory values are written to, taking new memory for their parts.
@@ -247,17 +258,24 @@ pub(crate) fn measure_at(
     }
 }
 
-/// The words of each block the parts of `value`, measured against `ty`
-/// already, take when a store writes it, one entry per block of at least a
-/// word, in no particular order: a list's and a map's include the
-/// [`HEADER`].
-pub(crate) fn parts(types: &Types, value: &Value, ty: TypeId) -> Result<Vec<usize>, RunError> {
-    let mut blocks = Vec::new();
-
-    match walk(types, value, ty, &mut NoPaths, &mut blocks) {
-        Ok(_) => Ok(blocks),
+/// As [`measure_at`], adding to `blocks` the words of each block the
+/// value's parts take when a store writes it, one entry per block of at
+/// least a word, a list's and a map's with its [`HEADER`]. The path from
+/// `root` to the value is made only on a mismatch.
+pub(crate) fn measure_parts(
+    types: &Types,
+    value: &Value,
+    ty: TypeId,
+    root: Root,
+    prefix: impl FnOnce() -> Vec<Seg>,
+    blocks: &mut Vec<usize>,
+) -> Result<(), RunError> {
+    match walk(types, value, ty, &mut NoPaths, blocks) {
+        Ok(_) => Ok(()),
         Err(Stop::Fault(error)) => Err(error),
-        Err(Stop::Mismatch(_)) => Err(fault(Fault::ValueChangedType)),
+        Err(Stop::Mismatch(_)) => Err(measure_at(types, value, ty, root, &prefix())
+            .err()
+            .unwrap_or_else(|| fault(Fault::ValueChangedType))),
     }
 }
 
@@ -402,7 +420,7 @@ fn walk<T: Trail>(
             // match, found without a lookup.
             (TypeNode::Record(fields), Repr::Record(map))
                 if fields.len() == map.len()
-                    && fields.iter().zip(map.keys()).all(|(f, k)| f.name == *k) =>
+                    && fields.iter().zip(map.keys()).all(|(f, k)| *f.name == **k) =>
             {
                 let words = types.record_len(ty);
                 blocks.block(words);
@@ -422,7 +440,7 @@ fn walk<T: Trail>(
             }
             (TypeNode::Record(fields), Repr::Record(map)) => {
                 let missing = fields.iter().position(|f| !map.contains_key(&f.name));
-                let extra = map.keys().any(|k| !fields.iter().any(|f| f.name == **k));
+                let extra = map.keys().any(|k| !fields.iter().any(|f| *f.name == **k));
 
                 match (missing, extra) {
                     (Some(field), _) => Found::RecordWithout {
@@ -570,7 +588,7 @@ pub(crate) fn write(
                 for (offset, field) in types.field_offsets(fields) {
                     // In step with the fields, as `measure` found them.
                     let value = match entries.next() {
-                        Some((name, value)) if *name == field.name => value,
+                        Some((name, value)) if **name == *field.name => value,
                         _ => map
                             .get(&field.name)
                             .ok_or_else(|| fault(Fault::RecordLostField))?,
@@ -731,7 +749,7 @@ pub(crate) fn read(
                 // The type's fields are sorted by name, each once.
                 let record = fields
                     .iter()
-                    .map(|f| f.name.clone())
+                    .map(|f| Name::Shared(f.name.clone()))
                     .zip(out.drain(at..))
                     .collect();
 

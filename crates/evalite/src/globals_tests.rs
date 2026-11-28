@@ -1854,3 +1854,119 @@ fn growing_a_part_reuses_its_words() {
     assert_eq!(globals.get_at(&specialty), Some(words(3)));
     assert_tidy(&globals);
 }
+
+#[test]
+fn value_ref_reads_in_place() {
+    let mut env = Environment::new();
+    let entry = Type::record([
+        ("bonus", Type::option(Type::int())),
+        ("dead", Type::bool()),
+        ("name", Type::string()),
+        ("tags", Type::list(Type::option(Type::string()))),
+    ]);
+    env.value("sheet", Type::map(Type::string(), entry))
+        .unwrap();
+    env.value("count", Type::int()).unwrap();
+
+    let mut globals = Globals::new(&env);
+    assert!(globals.get_ref("sheet").is_none());
+    assert!(globals.get_ref("missing").is_none());
+
+    let entry = |bonus: Option<i64>, dead, name: &str, tags: &[Option<&str>]| {
+        Value::record([
+            (
+                "bonus",
+                bonus.map_or(Value::none(), |b| Value::some(Value::int(b))),
+            ),
+            ("dead", Value::bool(dead)),
+            ("name", Value::string(name)),
+            (
+                "tags",
+                Value::list(tags.iter().map(|t| match t {
+                    Some(t) => Value::some(Value::string(*t)),
+                    None => Value::none(),
+                })),
+            ),
+        ])
+    };
+    let sheet = Value::map([
+        (
+            Value::string("a"),
+            entry(Some(2), false, "Ann", &[Some("x"), None]),
+        ),
+        (
+            Value::string("b"),
+            entry(None, true, "a longer name than eight", &[]),
+        ),
+    ]);
+    globals.set("sheet", &sheet).unwrap();
+    globals.set("count", &Value::int(-3)).unwrap();
+
+    let count = globals.get_ref("count").unwrap();
+    assert_eq!(count.as_int(), Some(-3));
+    assert_eq!(count.as_bool(), None);
+    assert_eq!(count.string(), None);
+    assert_eq!(count.len(), None);
+    assert!(count.field("name").is_none());
+    assert_eq!(count.items().len(), 0);
+    assert_eq!(count.entries().len(), 0);
+    assert!(count.fields().is_none());
+    assert!(count.option().is_none());
+
+    let sheet_ref = globals.get_ref("sheet").unwrap();
+    assert_eq!(sheet_ref.len(), Some(2));
+    assert_eq!(sheet_ref.is_empty(), Some(false));
+    assert_eq!(sheet_ref.to_value(), Some(sheet));
+    assert!(sheet_ref.key(&Value::string("c")).is_none());
+    assert!(sheet_ref.key(&Value::int(1)).is_none());
+    assert!(sheet_ref.index(0).is_none());
+
+    let a = sheet_ref.key(&Value::string("a")).unwrap();
+    let bonus = a.field("bonus").unwrap().option().unwrap().unwrap();
+    assert_eq!(bonus.as_int(), Some(2));
+    assert_eq!(a.field("dead").unwrap().as_bool(), Some(false));
+    assert_eq!(a.field("name").unwrap().string().as_deref(), Some("Ann"));
+    assert!(a.field("missing").is_none());
+
+    let tags = a.field("tags").unwrap();
+    let tags: Vec<_> = tags
+        .items()
+        .map(|t| t.option().unwrap().and_then(|t| t.string()))
+        .collect();
+    assert_eq!(tags, [Some("x".to_owned()), None]);
+    assert!(a.field("tags").unwrap().index(2).is_none());
+
+    let names: Vec<_> = a.fields().unwrap().map(|(name, _)| name).collect();
+    assert_eq!(names, ["bonus", "dead", "name", "tags"]);
+
+    let (key, b) = sheet_ref.entries().nth(1).unwrap();
+    assert_eq!(key.string().as_deref(), Some("b"));
+    assert!(matches!(b.field("bonus").unwrap().option(), Some(None)));
+    assert_eq!(b.field("dead").unwrap().as_bool(), Some(true));
+    let name = b.field("name").unwrap().string();
+    assert_eq!(name.as_deref(), Some("a longer name than eight"));
+    assert_eq!(b.field("tags").unwrap().is_empty(), Some(true));
+}
+
+#[test]
+fn bump_and_free_blocks_mix() {
+    let mut env = Environment::new();
+    env.value("a", Type::list(Type::string())).unwrap();
+    env.value("b", Type::list(Type::string())).unwrap();
+
+    let list =
+        |n: usize, len: usize| Value::list((0..n).map(|k| Value::string("s".repeat(len + k % 3))));
+
+    let mut globals = Globals::new(&env);
+    globals.set("a", &list(8, 9)).unwrap();
+    globals.set("b", &list(4, 30)).unwrap();
+    // Frees `a`'s blocks, which `b`'s new parts take some of, the rest
+    // past the end.
+    globals.set("a", &Value::list([])).unwrap();
+    let big = list(16, 12);
+    globals.set("b", &big).unwrap();
+    assert_eq!(globals.get("b"), Some(big.clone()));
+    globals.set("a", &list(3, 1)).unwrap();
+    assert_eq!(globals.get("a"), Some(list(3, 1)));
+    assert_eq!(globals.get("b"), Some(big));
+}

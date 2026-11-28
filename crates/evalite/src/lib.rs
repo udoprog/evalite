@@ -782,6 +782,7 @@ mod structure;
 mod syntax;
 mod types;
 mod value;
+mod view;
 mod vm;
 mod word;
 
@@ -845,5 +846,6 @@ pub use self::structure::{
 pub(crate) use self::syntax::Syntax;
 pub use self::types::{FieldTypes, MAX_TYPE_DEPTH, MAX_TYPE_NODES, Type};
 pub use self::value::{Fields, Value};
+pub use self::view::ValueRef;
 pub use self::vm::{DEFAULT_FUEL, DEFAULT_MEMORY, Host, Limits, Machine, Outcome, Run};
 pub use syntree::Span;

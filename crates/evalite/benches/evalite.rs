@@ -721,6 +721,35 @@ fn scale(c: &mut Criterion) {
             b.iter(|| black_box(globals.get("catalog").unwrap()))
         });
 
+        // Every entry's field read in place, against building the map with
+        // `get` above.
+        group.bench_function(BenchmarkId::new("view_sum", n), |b| {
+            b.iter(|| {
+                let catalog = globals.get_ref("catalog").unwrap();
+                let sum: i64 = catalog
+                    .entries()
+                    .filter_map(|(_, entry)| entry.field("dice")?.as_int())
+                    .sum();
+                black_box(sum)
+            })
+        });
+
+        // One entry's field, by path and in place.
+        let key = Value::int(n as i64 / 2);
+        let dice = Path::value("catalog").int_key(n as i64 / 2).field("dice");
+
+        group.bench_function(BenchmarkId::new("get_at_key", n), |b| {
+            b.iter(|| black_box(globals.get_at(black_box(&dice)).unwrap()))
+        });
+
+        group.bench_function(BenchmarkId::new("view_key", n), |b| {
+            b.iter(|| {
+                let catalog = globals.get_ref("catalog").unwrap();
+                let entry = catalog.key(black_box(&key)).unwrap();
+                black_box(entry.field("dice").unwrap().as_int().unwrap())
+            })
+        });
+
         // Reading a whole map from a run.
         let program = evalite::compile("catalog", &env).unwrap();
         let mut machine = Machine::new(Limits::new().fuel(u64::MAX));

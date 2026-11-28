@@ -3,6 +3,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
+use std::sync::Arc;
 
 use musli::{Decode, Encode};
 
@@ -466,7 +467,8 @@ impl TypeId {
 /// A record's field in a [`TypeNode`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Encode, Decode)]
 pub(crate) struct FieldNode {
-    pub(crate) name: String,
+    /// Shared with the records read back, so a read clones no name.
+    pub(crate) name: Arc<str>,
     pub(crate) ty: TypeId,
 }
 
@@ -727,9 +729,7 @@ impl Types {
             TypeNode::Int | TypeNode::Bool | TypeNode::String => 0,
             TypeNode::List(t) => self.hash_ids(1, &[*t]),
             TypeNode::Option(t) => self.hash_ids(2, &[*t]),
-            TypeNode::Record(fields) => {
-                self.hash_record(fields.iter().map(|f| (f.name.as_str(), f.ty)))
-            }
+            TypeNode::Record(fields) => self.hash_record(fields.iter().map(|f| (&*f.name, f.ty))),
             TypeNode::Map { key, value } => self.hash_ids(4, &[*key, *value]),
         }
     }
@@ -860,9 +860,7 @@ impl Types {
             return None;
         };
 
-        let n = fields
-            .binary_search_by(|f| f.name.as_str().cmp(name))
-            .ok()?;
+        let n = fields.binary_search_by(|f| (*f.name).cmp(name)).ok()?;
         Some((n, *entry.offsets.get(n)?, fields.get(n)?))
     }
 
@@ -1069,7 +1067,7 @@ impl Types {
                                     f.len() == fields.len()
                                         && f.iter()
                                             .zip(names())
-                                            .all(|(f, (name, ty))| f.ty == ty && f.name == name)
+                                            .all(|(f, (name, ty))| f.ty == ty && *f.name == *name)
                                 }
                                 _ => false,
                             });
@@ -1080,7 +1078,7 @@ impl Types {
                                     let node = TypeNode::Record(
                                         names()
                                             .map(|(name, ty)| FieldNode {
-                                                name: name.to_owned(),
+                                                name: Arc::from(name),
                                                 ty,
                                             })
                                             .collect(),
@@ -1208,7 +1206,7 @@ impl Types {
 
                             for field in fields {
                                 let ty = map.get(field.ty.index()).copied().flatten()?;
-                                field.name.as_str().hash(&mut hasher);
+                                field.name.hash(&mut hasher);
                                 ty.hash(&mut hasher);
                             }
 
@@ -1320,7 +1318,7 @@ impl Types {
                         && fields
                             .iter()
                             .zip(record)
-                            .all(|(field, (name, ty))| field.name == *name && part(field.ty, ty))
+                            .all(|(field, (name, ty))| *field.name == **name && part(field.ty, ty))
                 }
                 _ => false,
             };
@@ -1480,7 +1478,7 @@ impl Types {
                     let mut record = BTreeMap::new();
 
                     for field in fields {
-                        record.insert(field.name.clone(), part(&built, field.ty)?);
+                        record.insert(field.name.to_string(), part(&built, field.ty)?);
                     }
 
                     Type::record(record)

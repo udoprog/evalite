@@ -870,7 +870,7 @@ fn function_name(names: Option<&dyn Names>, function: u32) -> Option<&str> {
 
 fn field_name(names: Option<&dyn Names>, record: TypeId, field: u32) -> Option<&str> {
     match names?.types().get(record)? {
-        TypeNode::Record(fields) => Some(index(fields, field)?.name.as_str()),
+        TypeNode::Record(fields) => Some(&*index(fields, field)?.name),
         _ => None,
     }
 }

@@ -3,7 +3,9 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::iter::FusedIterator;
+use std::ops::Deref;
 use std::slice;
+use std::sync::Arc;
 
 use crate::message::Found;
 use crate::types::is_field_name;
@@ -59,16 +61,80 @@ pub(crate) enum Repr {
     Map(Vec<(Value, Value)>),
 }
 
+/// A record field's name: owned when a host built the record, shared with
+/// the record type when it was read from memory, so a read copies no name
+/// and a host's record costs no reference count.
+#[derive(Clone)]
+pub(crate) enum Name {
+    Owned(Box<str>),
+    Shared(Arc<str>),
+}
+
+impl Deref for Name {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        match self {
+            Self::Owned(name) => name,
+            Self::Shared(name) => name,
+        }
+    }
+}
+
+impl From<String> for Name {
+    #[inline]
+    fn from(name: String) -> Self {
+        Self::Owned(name.into_boxed_str())
+    }
+}
+
+impl From<&str> for Name {
+    #[inline]
+    fn from(name: &str) -> Self {
+        Self::Owned(Box::from(name))
+    }
+}
+
+impl PartialEq for Name {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for Name {}
+
+impl PartialOrd for Name {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Name {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        (**self).cmp(&**other)
+    }
+}
+
+impl fmt::Debug for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 /// A record's fields, sorted by name with each name once: a value read
 /// from memory is built from its type's fields, which are in that order,
 /// without a tree node per record.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct Record(Vec<(String, Value)>);
+pub(crate) struct Record(Vec<(Name, Value)>);
 
 impl Record {
     /// Fields already sorted by name with each name once, as a record
     /// type's are.
-    pub(crate) fn from_sorted(fields: Vec<(String, Value)>) -> Self {
+    pub(crate) fn from_sorted(fields: Vec<(Name, Value)>) -> Self {
         Self(fields)
     }
 
@@ -77,7 +143,7 @@ impl Record {
     }
 
     fn position(&self, name: &str) -> Result<usize, usize> {
-        self.0.binary_search_by(|(n, _)| n.as_str().cmp(name))
+        self.0.binary_search_by(|(n, _)| (**n).cmp(name))
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&Value> {
@@ -91,7 +157,7 @@ impl Record {
 
     /// Set the field `name`, keeping the order: appending when it sorts
     /// last, as fields read in name order do.
-    pub(crate) fn insert(&mut self, name: String, value: Value) {
+    pub(crate) fn insert(&mut self, name: Name, value: Value) {
         if self.0.last().is_none_or(|(last, _)| *last < name) {
             self.0.push((name, value));
             return;
@@ -111,15 +177,15 @@ impl Record {
         self.0.retain(|(n, v)| keep(n, v));
     }
 
-    pub(crate) fn iter(&self) -> slice::Iter<'_, (String, Value)> {
+    pub(crate) fn iter(&self) -> slice::Iter<'_, (Name, Value)> {
         self.0.iter()
     }
 
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&str, &mut Value)> {
-        self.0.iter_mut().map(|(n, v)| (n.as_str(), v))
+        self.0.iter_mut().map(|(n, v)| (&**n, v))
     }
 
-    pub(crate) fn keys(&self) -> impl DoubleEndedIterator<Item = &String> {
+    pub(crate) fn keys(&self) -> impl DoubleEndedIterator<Item = &Name> {
         self.0.iter().map(|(n, _)| n)
     }
 
@@ -128,14 +194,14 @@ impl Record {
     }
 }
 
-impl FromIterator<(String, Value)> for Record {
+impl FromIterator<(Name, Value)> for Record {
     /// Sorted by name; of a name given twice the last is kept.
-    fn from_iter<I: IntoIterator<Item = (String, Value)>>(iter: I) -> Self {
+    fn from_iter<I: IntoIterator<Item = (Name, Value)>>(iter: I) -> Self {
         let mut fields = iter.into_iter().collect::<Vec<_>>();
         // Stable, so of a name given twice the last is last.
         fields.sort_by(|(a, _), (b, _)| a.cmp(b));
 
-        let mut kept = Vec::<(String, Value)>::with_capacity(fields.len());
+        let mut kept = Vec::<(Name, Value)>::with_capacity(fields.len());
 
         for (name, value) in fields {
             match kept.last_mut() {
@@ -244,7 +310,10 @@ impl Value {
         K: Into<String>,
     {
         Self(Repr::Record(
-            fields.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            fields
+                .into_iter()
+                .map(|(k, v)| (Name::from(k.into()), v))
+                .collect(),
         ))
     }
 
@@ -546,7 +615,7 @@ impl Value {
 /// ```
 #[derive(Debug, Clone)]
 pub struct Fields<'a> {
-    iter: slice::Iter<'a, (String, Value)>,
+    iter: slice::Iter<'a, (Name, Value)>,
 }
 
 impl<'a> Iterator for Fields<'a> {
@@ -554,7 +623,7 @@ impl<'a> Iterator for Fields<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let (name, value) = self.iter.next()?;
-        Some((name.as_str(), value))
+        Some((&**name, value))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -565,7 +634,7 @@ impl<'a> Iterator for Fields<'a> {
 impl DoubleEndedIterator for Fields<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
         let (name, value) = self.iter.next_back()?;
-        Some((name.as_str(), value))
+        Some((&**name, value))
     }
 }
 

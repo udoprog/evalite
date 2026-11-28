@@ -869,6 +869,13 @@ pub(crate) enum Repr {
 impl Repr {
     /// Its parts, in the order they are written.
     fn children(&self) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        self.each_child(|id| out.push(id));
+        out
+    }
+
+    /// Call `f` with each of its parts, in the order they are written.
+    fn each_child(&self, mut f: impl FnMut(NodeId)) {
         match self {
             Self::Hole
             | Self::Int(_)
@@ -876,19 +883,35 @@ impl Repr {
             | Self::Bool(_)
             | Self::String(_)
             | Self::Name(_)
-            | Self::Annotated { .. } => Vec::new(),
-            Self::Unary { operand, .. } | Self::Unwrap { operand } => vec![*operand],
-            Self::Binary { left, right, .. } => vec![*left, *right],
-            Self::Call { args, .. } | Self::List { entries: args } => args.clone(),
-            Self::Method { receiver, args, .. } => {
-                let mut out = Vec::with_capacity(args.len().saturating_add(1));
-                out.push(*receiver);
-                out.extend(args);
-                out
+            | Self::Annotated { .. } => {}
+            Self::Unary { operand, .. }
+            | Self::Unwrap { operand }
+            | Self::Field {
+                receiver: operand, ..
+            } => f(*operand),
+            Self::Binary {
+                left: a, right: b, ..
             }
-            Self::Field { receiver, .. } => vec![*receiver],
-            Self::Index { receiver, index } => vec![*receiver, *index],
-            Self::Map { entries } => entries.iter().flat_map(|(k, v)| [*k, *v]).collect(),
+            | Self::Index {
+                receiver: a,
+                index: b,
+            } => {
+                f(*a);
+                f(*b);
+            }
+            Self::Call { args, .. } | Self::List { entries: args } => {
+                args.iter().copied().for_each(f);
+            }
+            Self::Method { receiver, args, .. } => {
+                f(*receiver);
+                args.iter().copied().for_each(f);
+            }
+            Self::Map { entries } => {
+                for (k, v) in entries {
+                    f(*k);
+                    f(*v);
+                }
+            }
         }
     }
 
@@ -1265,12 +1288,23 @@ impl Structure {
     /// structure or is already part of something, or the structure has too many
     /// nodes to number.
     pub fn add(&mut self, node: Node) -> Result<NodeId, EditError> {
-        let id = NodeId(u32::try_from(self.nodes.len()).map_err(|_| EditKind::TooLarge)?);
         self.check_free(&node, None)?;
+        self.add_free(node)
+    }
+
+    /// [`add`](Self::add) a node whose parts are known to be free, as
+    /// those just added for it are.
+    fn add_free(&mut self, node: Node) -> Result<NodeId, EditError> {
+        let id = NodeId(u32::try_from(self.nodes.len()).map_err(|_| EditKind::TooLarge)?);
         self.attach(&node, id);
         self.nodes.push(node);
         self.parents.push(None);
         Ok(id)
+    }
+
+    /// How many nodes it has, those part of no expression included.
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes.len()
     }
 
     /// Replace node `at` with `node`. `at`'s old parts are no longer part
@@ -1363,9 +1397,13 @@ impl Structure {
     }
 
     fn attach(&mut self, node: &Node, parent: NodeId) {
-        for child in node.children() {
-            self.set_parent(child, Some(parent));
-        }
+        let parents = &mut self.parents;
+
+        node.0.each_child(|child| {
+            if let Some(slot) = parents.get_mut(child.index()) {
+                *slot = Some(parent);
+            }
+        });
     }
 
     /// Check that `node`'s parts can become part of a node: each exists,
@@ -2259,13 +2297,15 @@ fn from_tree(source: &str, tree: &Tree) -> Result<Structure, Diagnostic> {
 
         if !exit && !negative && node.value() != Syntax::Paren {
             stack.push((node, true));
-            stack.extend(
-                exprs(node)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .map(|n| (n, false)),
-            );
+            // The parts pushed in order, then turned, so the first is
+            // built first.
+            let start = stack.len();
+            stack.extend(exprs(node).map(|n| (n, false)));
+
+            if let Some(parts) = stack.get_mut(start..) {
+                parts.reverse();
+            }
+
             continue;
         }
 
@@ -2277,12 +2317,12 @@ fn from_tree(source: &str, tree: &Tree) -> Result<Structure, Diagnostic> {
             continue;
         }
 
-        let n = exprs(node).count();
+        let n = if negative { 0 } else { exprs(node).count() };
         let at = done
             .len()
-            .checked_sub(if negative { 0 } else { n })
+            .checked_sub(n)
             .ok_or_else(|| internal("fewer parts than expected"))?;
-        let parts = done.split_off(at);
+        let parts = done.get(at..).unwrap_or_default();
         let member = || {
             name_of(node)
                 .map(text)
@@ -2318,7 +2358,7 @@ fn from_tree(source: &str, tree: &Tree) -> Result<Structure, Diagnostic> {
                 operand: *parts.first().ok_or_else(|| internal("a lone operator"))?,
             }),
             Syntax::Binary => {
-                let [left, right] = parts.as_slice() else {
+                let [left, right] = parts else {
                     return Err(internal("a binary operator without two operands"));
                 };
 
@@ -2335,15 +2375,16 @@ fn from_tree(source: &str, tree: &Tree) -> Result<Structure, Diagnostic> {
                     .ok_or_else(|| internal("a call without a name"))?;
                 Node(Repr::Call {
                     function,
-                    args: parts,
+                    args: parts.to_vec(),
                 })
             }
             Syntax::Method => {
-                let mut parts = parts.into_iter();
+                let (receiver, args) =
+                    parts.split_first().ok_or_else(|| internal("no receiver"))?;
                 Node(Repr::Method {
-                    receiver: parts.next().ok_or_else(|| internal("no receiver"))?,
+                    receiver: *receiver,
                     name: member(),
-                    args: parts.collect(),
+                    args: args.to_vec(),
                 })
             }
             Syntax::Field => Node(Repr::Field {
@@ -2351,7 +2392,7 @@ fn from_tree(source: &str, tree: &Tree) -> Result<Structure, Diagnostic> {
                 name: member(),
             }),
             Syntax::Index => {
-                let [receiver, index] = parts.as_slice() else {
+                let [receiver, index] = parts else {
                     return Err(internal("an index without two parts"));
                 };
 
@@ -2360,9 +2401,11 @@ fn from_tree(source: &str, tree: &Tree) -> Result<Structure, Diagnostic> {
                     index: *index,
                 })
             }
-            Syntax::List => Node(Repr::List { entries: parts }),
+            Syntax::List => Node(Repr::List {
+                entries: parts.to_vec(),
+            }),
             Syntax::Map => {
-                let mut parts = parts.into_iter();
+                let mut parts = parts.iter().copied();
                 let mut entries = Vec::with_capacity(parts.len() / 2);
 
                 while let Some(key) = parts.next() {
@@ -2388,7 +2431,9 @@ fn from_tree(source: &str, tree: &Tree) -> Result<Structure, Diagnostic> {
             _ => return Err(internal("not an expression")),
         };
 
-        done.push(s.add(built).map_err(edit)?);
+        done.truncate(at);
+        // Its parts were each built just now and are part of nothing else.
+        done.push(s.add_free(built).map_err(edit)?);
     }
 
     let [root] = done.as_slice() else {

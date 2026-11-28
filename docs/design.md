@@ -795,12 +795,12 @@ produce them through the public API.
 **Shared value code** (`memory.rs`). Checking a `Value` against a type
 (`measure`, with a path-naming rerun on a mismatch), writing it (`write`),
 reading it back (`read`), the sizes of the blocks a value's parts take
-(`parts`) and the blocks a held value's parts are in (`blocks`) are free
+(`measure_parts`, which checks it too) and the blocks a held value's parts are in (`blocks`) are free
 functions over a `Words`/`WordsMut` trait: a word getter, the end of
 memory, a setter and an allocator, plus `alloc_entries` for a list's or a
 map's entries, which a store overrides to write the capacity header (the
-default, a run's memory, allocates the entries alone). `parts` and `blocks`
-are only used by the store, so they count the header in a list's or map's
+default, a run's memory, allocates the entries alone). `measure_parts` and
+`blocks` are only used by the store, so they count the header in a list's or map's
 block. A run's memory and a `Globals` store
 both implement it, so values have one layout and one checker wherever they
 are held. Every walk uses an explicit work list.
@@ -924,6 +924,13 @@ per record rather than a B-tree node: reading a map of two-field records
 back took a third less time at 10 000 entries and half at 100 000 once
 records stopped being `BTreeMap`s, most of the difference malloc and
 free (`scale/get_map`).
+
+A field's name (`value::Name`) is owned when the host built the record and
+shared otherwise: a record type's `FieldNode` holds its name as an
+`Arc<str>`, and a read takes another reference to it rather than copying
+it (about 15 to 25% off `get_map` and `record_get`). Names a host gives
+stay a plain `Box<str>`, so building and dropping a host's records costs
+no reference count (an `Arc` there made `update/set_whole` 14% slower).
 
 Running out is a run error. There are no backward jumps, so even without
 fuel a run is bounded by its code length. Fuel bounds the work per run that
@@ -1080,10 +1087,12 @@ it, and a program reading it is refused at load. Its memory:
 
 1. finds the slot by name (`NotDeclared` names the name, which the layout
    cannot);
-2. `measure`s the value against the slot's type (path-named mismatch);
-3. lists the block sizes the value's parts need (`parts`), and the blocks
-   the old value's parts hold (`blocks`, when set);
-4. plans the blocks (a `Plan`, below): frees the old blocks, then takes a
+2. `measure`s the value against the slot's type (path-named mismatch),
+   listing the block sizes its parts need in the same walk
+   (`measure_parts`), and lists the blocks the old value's parts hold
+   (`blocks`, when set). A value of a type without parts (an `Int`, a
+   `Bool`, an option of one) skips to step 4, written in place;
+3. plans the blocks (a `Plan`, below): frees the old blocks, then takes a
    block for each needed size, from the free lists or past the heap's end.
    If what it takes past the end is past the limit it is `TooLarge`, and
    the plan is undone, before any word changed, so a failed set leaves the
@@ -1091,15 +1100,19 @@ it, and a program reading it is refused at load. Its memory:
    with them last and takes their words, else, when words are free, it
    compacts once and tries again from step 1 (see "Compact and retry",
    below);
-5. `write`s the new value at the slot, its parts taking the planned blocks
+4. `write`s the new value at the slot, its parts taking the planned blocks
    by size;
-6. sets the flag, and compacts when more than half the heap is free.
+5. sets the flag, and compacts when more than half the heap is free.
 
 So replacing a value with one of the same shape reuses its blocks and the
 store does not grow (`replacing_a_part_frees`). The cost is O(old value +
 new value), plus a log per block for the free-list map.
 
 `get(name)` reads a set value back (`None` when unset or not declared).
+`get_ref(name)` gives a `ValueRef`, the value read in place: `as_int`,
+`field`, `key` (a binary search), `index`, `entries` and the like read only
+the words they need, so a host inspecting part of a large value builds no
+`Value` for the rest.
 
 **Updates by path** (Globals 3). `set_at(&path, &value)` replaces one part
 of a set value: a record's field, a list's entry, or the value of a map's
@@ -1124,10 +1137,10 @@ set an unset value); `get_at(&path)` reads a part (`None` for anything
 
    It never writes, so any error leaves the store as it was. A step error
    carries `AtPath`, the part it was taken from.
-2. `replace` is `set`'s steps 2 to 5 at that word: `measure_at` checks the
-   value against the part's type (a mismatch inside it is named by the
-   whole path, `at sheet.tracks[1].marks[1]`), `parts` and `blocks` of the
-   old part give the sizes, the limit is checked before anything changes,
+2. `replace` is `set`'s steps 2 to 4 at that word: `measure_parts` checks
+   the value against the part's type (a mismatch inside it is named by the
+   whole path, `at sheet.tracks[1].marks[1]`) and gives its sizes, with
+   `blocks` of the old part, the limit is checked before anything changes,
    the old part's blocks are freed, and the new part is `write`n in place.
    The words around it (the record's other fields, the list's other
    entries, the map's keys) are untouched, so a map stays sorted.
@@ -1224,7 +1237,11 @@ the 30th cycle with 65 words live.
   are kept by size (`Pool`), and its `write` takes them as it reaches each
   part (`Planned`, the heap as `WordsMut`); a block left over, a fault,
   is freed. A plan takes the largest blocks first, so smaller ones take
-  what larger ones leave; a growing list's or map's new block is taken
+  what larger ones leave. The blocks no free one holds are taken past the
+  end as one region, which the write hands out in order (a block of a
+  size the pool has none left of comes from it), so a fresh value costs
+  no map operation per block; with no free blocks at all the sizes are
+  only summed; a growing list's or map's new block is taken
   before its old block is freed, as its entries are copied out of it.
 - **Compaction** (`Heap::compacted`), after any update that leaves more
   than half the heap free (`free_words × 2 > heap`): from each set slot,
@@ -1434,7 +1451,8 @@ stored form's, so variants keep their order.
     where binding power needs them (`Repr::power`; negative literals bind as
     prefix).
   - `from_text` parses and builds nodes, dropping parentheses and reading
-    `_` as a hole.
+    `_` as a hole. Each node's parts are the nodes built just before it,
+    so it adds them without `check_free`.
 - **Compiling.**
   1. `check_nodes` reports every hole and every name that can't be written
      (invalid or reserved: `true`, `false`, `_`), in text order, except

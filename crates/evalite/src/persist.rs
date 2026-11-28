@@ -15,7 +15,7 @@ use super::{Globals, GlobalsError};
 use crate::memory;
 use crate::message::{Fault, Invalid, Message, RunError};
 use crate::types::Kind;
-use crate::value::{Record, Repr, key_order};
+use crate::value::{Name, Record, Repr, key_order};
 use crate::{DEFAULT_GLOBALS, Environment, MAX_TYPE_DEPTH, Type, Value};
 
 /// The version of the stored form [`Globals::to_bytes`] writes. Format 2
@@ -482,7 +482,7 @@ pub(crate) fn to_parts(value: &Value) -> Vec<Part> {
                 work.extend(items.iter().rev());
             }
             Repr::Record(fields) => {
-                parts.push(Part::Record(fields.keys().cloned().collect()));
+                parts.push(Part::Record(fields.keys().map(|k| k.to_string()).collect()));
                 work.extend(fields.values().rev());
             }
             Repr::Map(entries) => {
@@ -567,7 +567,7 @@ impl Open {
             }
             Self::Record { names, fields } => {
                 if let Some(name) = names.next() {
-                    fields.insert(name, value);
+                    fields.insert(Name::from(name), value);
                 }
 
                 Ok((names.len() == 0).then(|| Value(Repr::Record(std::mem::take(fields)))))
