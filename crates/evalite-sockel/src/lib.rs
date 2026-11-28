@@ -505,6 +505,7 @@ pub const CLASSES: &[&str] = &[
     "sockel-pick-row-name",
     "sockel-pill",
     "sockel-pill-button",
+    "sockel-pill-icon",
     "sockel-pill-label",
     "sockel-placed",
     "sockel-plain",
