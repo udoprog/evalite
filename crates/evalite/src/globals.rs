@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::env::refused;
 use crate::memory::{self, Words, WordsMut, count, fault, get, inside};
@@ -65,7 +66,9 @@ pub const DEFAULT_GLOBALS: u32 = 1 << 20;
 /// ```
 #[derive(Debug, Clone)]
 pub struct Globals {
-    layout: Layout,
+    /// Shared with every store made from the same environment while it
+    /// declares nothing more, and never changed (section 7).
+    layout: Arc<Layout>,
     heap: Heap,
     /// Whether the value whose slot starts at each word of the slots is
     /// set.
@@ -100,12 +103,17 @@ impl Heap {
 }
 
 /// The values of a store, which name them in errors.
-#[derive(Debug, Clone)]
-struct Layout {
-    /// No other layout made in the process has it, but a clone of the
-    /// store, whose layout is the same; 0 once ids run out, which proves
-    /// nothing. A layout never changes once made, so a program accepted
-    /// by it once is accepted again without checking (section 7).
+///
+/// It never changes once made, and is shared: every store made from one
+/// environment between two of its declarations holds the same one, as
+/// does a clone of any of them. Nothing may write to it; a store that
+/// needed another layout would make a new one, with a new id.
+#[derive(Debug)]
+pub(crate) struct Layout {
+    /// No other layout made in the process has it; 0 once ids run out,
+    /// which proves nothing. A layout never changes once made, so a
+    /// program accepted by it once is accepted again without checking by
+    /// every store holding it (section 7).
     id: u64,
     fingerprint: u64,
     types: Types,
@@ -115,13 +123,71 @@ struct Layout {
     names: BTreeMap<String, usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Held {
     name: String,
     ty: Type,
     /// Its type in the store's table, which a declared type always has.
     id: Option<TypeId>,
     at: u32,
+}
+
+impl Layout {
+    /// The layout of the values `env` declares now, with a new id.
+    fn of(env: &Environment) -> Self {
+        let mut types = Types::new();
+        let slots = env
+            .slots
+            .iter()
+            .map(|slot| Held {
+                name: slot.name.clone(),
+                ty: slot.ty.clone(),
+                id: types.intern(&slot.ty),
+                at: slot.at,
+            })
+            .collect();
+
+        Self {
+            id: next_layout_id(),
+            fingerprint: env.fingerprint(),
+            types,
+            slots,
+            names: env.names.clone(),
+        }
+    }
+}
+
+/// An environment's store layout, made by the first store made from it
+/// and shared by every store after, until the environment declares
+/// another value and [`clear`](Self::clear)s it (section 7).
+///
+/// A clone of the environment shares it: the two declare the same values
+/// until one of them declares another, which clears its own.
+#[derive(Clone, Default)]
+pub(crate) struct SharedLayout(OnceLock<Arc<Layout>>);
+
+impl SharedLayout {
+    /// The layout of `env`, whose layout this is, made now if no store
+    /// has been made since it last changed.
+    fn get(&self, env: &Environment) -> Arc<Layout> {
+        Arc::clone(self.0.get_or_init(|| Arc::new(Layout::of(env))))
+    }
+
+    /// Forget the layout, as the environment's values have changed: the
+    /// next store makes a new one, with a new id. Stores made before keep
+    /// theirs.
+    pub(crate) fn clear(&mut self) {
+        self.0 = OnceLock::new();
+    }
+}
+
+impl fmt::Debug for SharedLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0.get() {
+            Some(layout) => write!(f, "SharedLayout({})", layout.id),
+            None => f.write_str("SharedLayout(None)"),
+        }
+    }
 }
 
 /// A layout id no layout made before has: 1 for the first, then counting
@@ -182,18 +248,6 @@ impl Globals {
     /// # Ok::<_, Box<dyn std::error::Error>>(())
     /// ```
     pub fn with_limit(env: &Environment, words: u32) -> Self {
-        let mut types = Types::new();
-        let slots = env
-            .slots
-            .iter()
-            .map(|slot| Held {
-                name: slot.name.clone(),
-                ty: slot.ty.clone(),
-                id: types.intern(&slot.ty),
-                at: slot.at,
-            })
-            .collect::<Vec<_>>();
-
         let slot_words = usize::try_from(env.slot_words()).unwrap_or(usize::MAX);
         // Every word, the end included, is addressable by a reference.
         let room = usize::try_from(u32::MAX)
@@ -202,13 +256,7 @@ impl Globals {
             .min(usize::try_from(words).unwrap_or(usize::MAX));
 
         Self {
-            layout: Layout {
-                id: next_layout_id(),
-                fingerprint: env.fingerprint(),
-                types,
-                slots,
-                names: env.names.clone(),
-            },
+            layout: env.layout.get(env),
             heap: Heap {
                 words: vec![Word::int(0); slot_words],
                 slot_words,
@@ -1607,7 +1655,7 @@ impl Globals {
             .map(|frame| {
                 Shown {
                     message: &frame.message,
-                    names: Some(&self.layout),
+                    names: Some(&*self.layout),
                 }
                 .to_string()
                 .into_boxed_str()

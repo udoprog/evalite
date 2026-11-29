@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::globals::SharedLayout;
 use crate::types::{Kind, TypeFault, TypeId, Types, check_type, is_value_name};
 use crate::{Program, Type};
 
@@ -279,6 +280,9 @@ pub struct Environment {
     /// Every declared value's type pre-interned, so compiling copies
     /// already-interned nodes instead of walking `Type` trees each time.
     pub(crate) types: Types,
+    /// The layout of the stores made from it since it last declared a
+    /// value, which they share with its id (section 7).
+    pub(crate) layout: SharedLayout,
 }
 
 /// Where a declared value is held: `width` words from word `at` of the
@@ -345,6 +349,7 @@ impl Environment {
         self.words = words;
 
         self.fingerprint.value(name, &ty);
+        self.layout.clear();
         self.names.insert(name.to_owned(), self.slots.len());
         self.slots.push(Slot {
             name: name.to_owned(),

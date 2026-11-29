@@ -898,6 +898,16 @@ fn scale(c: &mut Criterion) {
             })
         });
 
+        let mut full = Globals::new(&env);
+
+        for (k, name) in names.iter().enumerate() {
+            full.set(name, &Value::int(k as i64)).unwrap();
+        }
+
+        group.bench_function(BenchmarkId::new("globals_clone", n), |b| {
+            b.iter(|| black_box(full.clone()))
+        });
+
         let program = evalite::compile(&format!("{} + 1", names[n / 2]), &env).unwrap();
         let mut machine = Machine::new(Limits::new());
 

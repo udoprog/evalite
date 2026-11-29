@@ -1120,22 +1120,34 @@ kept as stored metadata and a quick hint (`Program::fingerprint()` against
 `Environment::fingerprint()`), never as grounds to accept.
 
 **Accepted once, accepted again.** What a hash cannot prove, identity
-can. A store's layout (its slots, their types and names) never changes
-once `Globals::with_limit` makes it, and each layout gets an id from a
-process-wide counter (`next_layout_id`, from 1; 0 once all 2^64 are
-taken, which proves nothing and is never cached). A clone of the store
-holds the same layout, so it keeps the id. A program holds `accepted`, an
-`AtomicU64` (so `Program` stays `Send + Sync`) with the id of the last
-layout that accepted it. `Globals::refused` (and so `Machine::load` and
-`Globals::accepts`) skips `env::refused` when the ids match, and records
-the id after a full check accepts; a refusal leaves it as it was. Any
-other store, one made from the same environment included, has another id
-and is checked read by read. The cell keeps one id, so a program loaded
-against two stores in turn is checked each time; one store per program,
-as sheets and characterize do, is checked once. `Relaxed` ordering is
-enough: the id stands for an immutable layout, so no other memory is
-published with it. Were a store's layout ever to change in place, the
-change would have to take a fresh id (in effect a generation). The
+can. A store's layout (`globals::Layout`: its slots, their types and
+names, and its type table) never changes once made, and each layout gets
+an id from a process-wide counter (`next_layout_id`, from 1; 0 once all
+2^64 are taken, which proves nothing and is never cached), so an id names
+exactly one layout. The layout is shared as an `Arc<Layout>`: the
+environment caches it (`Environment::layout`, a `SharedLayout` around a
+`OnceLock`), made by the first store made from it and handed to every
+store after, so all the stores of an unchanged environment, and their
+clones, hold the same layout and id (930cc03f; before it, every store made
+its own, about 40 ns per declared value, and had its own id). Declaring a
+value clears the cache, so a store made after has a new layout and id;
+stores made before keep theirs. A refused declaration changes nothing and
+keeps it; declaring a function keeps it too, as functions are not in a
+store's layout. A clone of the environment shares the cache until either
+declares another value. Nothing writes to a shared layout: a store that
+needed another would make a new one with a new id. A program holds
+`accepted`, an `AtomicU64` (so `Program` stays `Send + Sync`) with the id
+of the last layout that accepted it. `Globals::refused` (and so
+`Machine::load` and `Globals::accepts`) skips `env::refused` when the ids
+match, and records the id after a full check accepts; a refusal leaves it
+as it was. So a program accepted by one store loads into every store of
+the same unchanged environment without a check. Any other store, one of
+an environment changed since or of another environment declaring the same
+values, has another id and is checked read by read. The cell keeps one
+id, so a program loaded against stores of two layouts in turn is checked
+each time; stores of one environment, as sheets and characterize make,
+check it once. `Relaxed` ordering is enough: the id stands for an
+immutable layout, so no other memory is published with it. The
 environment's own `Environment::accepts` is not cached: an environment
 grows, and it is not on the load path.
 
@@ -1145,8 +1157,9 @@ would have to keep the token beside the program; the cache needs nothing
 of them.
 
 **The store** (`globals.rs`). `Globals::new(&env)` (or `with_limit(&env,
-words)`) copies the environment's slots (name, `Type`, slot word), interns
-each type into a type table of its own, and records the fingerprint. It
+words)`) takes the environment's shared layout, made on first use from its
+slots (name, `Type`, slot word) with each type interned into a type table
+of its own and the fingerprint recorded, and zeroes its slot area. It
 holds the values declared when it is made; one declared later is not in
 it, and a program reading it is refused at load. Its memory:
 

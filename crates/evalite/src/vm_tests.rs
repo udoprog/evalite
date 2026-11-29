@@ -1326,13 +1326,16 @@ fn stores_check_layouts() {
     assert!(machine.load(&program, &globals).is_err());
 }
 
-/// A program accepted by a store is not checked again against it, but is
-/// against any other store, one made from the same environment included:
-/// only the store's own layout id proves the layout.
+/// A program accepted by a store is not checked again against it, nor
+/// against any store sharing its layout: every store made from one
+/// environment between two of its declarations, and their clones. Any
+/// other store, one of another environment declaring the same values
+/// included, has another layout id and is checked read by read.
 #[test]
 fn stores_remember_accepted_programs() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<Program>();
+    send_sync::<Environment>();
 
     let mut env = Environment::new();
     env.value("wits", Type::int()).unwrap();
@@ -1347,21 +1350,31 @@ fn stores_remember_accepted_programs() {
     );
     assert!(program.accepted.by(first.layout_id()));
 
-    // A store of the same layout has its own id, so it checks again.
+    // A store of the same unchanged environment shares the layout and
+    // its id, so the program loads into it without a check.
     let same = store_of(&env, &[("wits", int(5))]);
-    assert_ne!(same.layout_id(), first.layout_id());
-    assert!(!program.accepted.by(same.layout_id()));
+    assert_eq!(same.layout_id(), first.layout_id());
+    assert!(program.accepted.by(same.layout_id()));
     assert_eq!(
         machine.load(&program, &same).unwrap().run().unwrap().value,
         int(6)
     );
-    assert!(program.accepted.by(same.layout_id()));
-    assert!(!program.accepted.by(first.layout_id()));
 
     // A clone holds the same layout, so it keeps the id.
     let clone = same.clone();
     assert_eq!(clone.layout_id(), same.layout_id());
     assert!(clone.accepts(&program));
+
+    // Another environment declaring the same values has a layout of its
+    // own, so its store checks again, and accepts.
+    let mut twin = Environment::new();
+    twin.value("wits", Type::int()).unwrap();
+    let twin = Globals::new(&twin);
+    assert_ne!(twin.layout_id(), first.layout_id());
+    assert!(!program.accepted.by(twin.layout_id()));
+    assert!(twin.accepts(&program));
+    assert!(program.accepted.by(twin.layout_id()));
+    assert!(!program.accepted.by(first.layout_id()));
 
     // A store where `wits` is declared again as a Bool is checked, and
     // refused, though the program was accepted at the same slot before;
@@ -1374,23 +1387,76 @@ fn stores_remember_accepted_programs() {
         chain(&machine.load(&program, &redeclared).unwrap_err(), &program),
         "the store does not hold `wits` where the program reads it, of its type: while loading the program"
     );
-    assert!(program.accepted.by(same.layout_id()));
+    assert!(program.accepted.by(twin.layout_id()));
 
-    // Redeclaring a name keeps the first declaration, and a store made
-    // after has a new id: it checks the program again, and accepts it.
+    // Redeclaring a name is refused and changes nothing, so the layout is
+    // still shared. Declaring another value gives a store made after a
+    // new id: it checks the program again, and accepts it. Stores made
+    // before keep theirs.
     assert!(env.value("wits", Type::bool()).is_err());
+    assert_eq!(Globals::new(&env).layout_id(), first.layout_id());
     env.value("name", Type::string()).unwrap();
     let after = store_of(&env, &[("wits", int(9))]);
+    assert_ne!(after.layout_id(), first.layout_id());
     assert!(!program.accepted.by(after.layout_id()));
     assert_eq!(
         machine.load(&program, &after).unwrap().run().unwrap().value,
         int(10)
     );
     assert!(program.accepted.by(after.layout_id()));
+    assert_eq!(first.layout_id(), same.layout_id());
 
     // A clone of the program keeps what accepted it; id 0 proves nothing.
     assert!(program.clone().accepted.by(after.layout_id()));
     assert!(!program.accepted.by(0));
+}
+
+/// A store made after its environment changed has a new layout, which
+/// refuses a program reading a value it holds no longer as read, or
+/// checks again one it does; an unchanged environment's stores share
+/// one, and so does a clone of the environment until either declares
+/// more. Declaring a function changes no value, so it keeps the layout.
+#[test]
+fn stores_share_their_environments_layout() {
+    let mut env = Environment::new();
+    env.value("wits", Type::int()).unwrap();
+    let program = compile("wits + 1", &env).unwrap();
+
+    let a = Globals::new(&env);
+    let b = Globals::with_limit(&env, 4);
+    assert_eq!(a.layout_id(), b.layout_id());
+    assert_ne!(a.layout_id(), 0);
+
+    // Accepted by one, the program is accepted by the other unchecked.
+    assert!(a.accepts(&program));
+    assert!(program.accepted.by(b.layout_id()));
+    let mut machine = Machine::default();
+    assert!(machine.load(&program, &b).is_ok());
+
+    // A function is not in the store's layout.
+    env.function("rating", [Type::string()], Type::int())
+        .unwrap();
+    assert_eq!(Globals::new(&env).layout_id(), a.layout_id());
+
+    // A clone shares the layout until it declares another value; then
+    // its stores have another, and the original's keep theirs.
+    let mut clone = env.clone();
+    assert_eq!(Globals::new(&clone).layout_id(), a.layout_id());
+    clone.value("name", Type::string()).unwrap();
+    let grown = Globals::new(&clone);
+    assert_ne!(grown.layout_id(), a.layout_id());
+    assert_eq!(Globals::new(&env).layout_id(), a.layout_id());
+
+    // A program the grown environment's stores have not seen is checked
+    // read by read, and one reading a value they lack is refused.
+    let reads_name = compile("name", &clone).unwrap();
+    assert!(!a.accepts(&reads_name));
+    assert!(grown.accepts(&reads_name));
+    assert!(!program.accepted.by(grown.layout_id()));
+    assert!(grown.accepts(&program));
+
+    // Two stores from the grown environment share again.
+    assert_eq!(Globals::new(&clone).layout_id(), grown.layout_id());
 }
 
 /// A store and a machine together are at most what a reference can
