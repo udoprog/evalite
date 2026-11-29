@@ -417,8 +417,10 @@ two have one checker and identical errors (section 9).
 - Builds a lossless `syntree` tree (`Syntax` kinds in `syntax.rs`). Every byte
   is covered, whitespace included, and nodes never end in whitespace.
 - The flavor `Flavor` is compact: `u32` pointers and widths, and no token
-  index (`EmptyVec`), since evalite never queries one. `Builder` node/token
-  capacities and the parser's `frames`/`groups` stacks are pre-reserved from
+  index (`EmptyVec`), since evalite never queries one. Storage is syntree's
+  default `Vec`. `Builder` node/token capacities, its checkpoints
+  (`reserve_checkpoints`, a quarter of the length, at least 16) and the
+  parser's `frames`/`groups` stacks are pre-reserved from
   `source.len().min(DEFAULT_MAX_LEN)`, and single-token literals and plain/dot
   names use `open`/`close` directly instead of `checkpoint`/`close_at`.
 - It is not recursive. It is a two-state loop (`Operand`/`Operator`) with

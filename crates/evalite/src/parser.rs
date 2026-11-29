@@ -11,61 +11,6 @@ syntree::flavor! {
     pub(crate) struct Flavor {
         type Index = u32;
         type Width = u32;
-        type Storage<T> = Store<T>;
-    }
-}
-
-/// A tree's storage: a `Vec` which starts at [`Store::MIN`] entries when it
-/// first grows, so the builder's checkpoints, which it cannot be told the
-/// capacity of, do not grow one doubling at a time from 4 in every parse.
-#[derive(Debug, Clone)]
-pub(crate) struct Store<T>(Vec<T>);
-
-impl<T> Store<T> {
-    const MIN: usize = 16;
-}
-
-impl<T> std::ops::Deref for Store<T> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
-        &self.0
-    }
-}
-
-impl<T> std::ops::DerefMut for Store<T> {
-    fn deref_mut(&mut self) -> &mut [T] {
-        &mut self.0
-    }
-}
-
-impl<T> syntree::Storage<T> for Store<T> {
-    type Error = std::convert::Infallible;
-
-    const EMPTY: Self = Self(Vec::new());
-
-    fn with_capacity(capacity: usize) -> Result<Self, Self::Error> {
-        let mut vec = Vec::new();
-        _ = vec.try_reserve_exact(capacity);
-        Ok(Self(vec))
-    }
-
-    fn capacity(&self) -> usize {
-        self.0.capacity()
-    }
-
-    fn reserve(&mut self, additional: usize) -> Result<(), Self::Error> {
-        _ = self.0.try_reserve(additional);
-        Ok(())
-    }
-
-    fn push(&mut self, item: T) -> Result<(), Self::Error> {
-        if self.0.capacity() == 0 {
-            _ = self.0.try_reserve(Self::MIN);
-        }
-
-        self.0.push(item);
-        Ok(())
     }
 }
 
@@ -212,7 +157,10 @@ pub(crate) fn parse_in(
     let bounded = source.len().min(DEFAULT_MAX_LEN);
     let nodes = (bounded / 2).max(8);
     let tokens = (bounded / 2).saturating_add(16);
-    let tree = Builder::with_capacities(nodes, tokens)
+    let mut tree = Builder::with_capacities(nodes, tokens)
+        .map_err(internal)
+        .map_err(Diagnostics::one)?;
+    tree.reserve_checkpoints((bounded / 4).max(16))
         .map_err(internal)
         .map_err(Diagnostics::one)?;
 
