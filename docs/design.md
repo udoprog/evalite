@@ -899,10 +899,18 @@ verified programs never cause.
 They are made from the verified code the first time the program runs, in a
 `OnceLock`, and never stored: `to_bytes` writes `code`, so the stored format
 does not change. Making them in `verify` instead cost `from_bytes` 5–12%,
-for programs that may never run. There is one op per instruction, at
-the same index. Most ops are the instruction itself (`Op::Instr`). The rest
-have their type's width worked out, or fuse a short run of instructions that
-holds no jump:
+for programs that may never run. There is one op per instruction, at the
+same index. Each instruction's op has what its types say worked out when
+the op is made: a `Global`'s or `Field`'s width, whether an option is
+tagged and its value's width (`UnwrapOrTagged(width)` or `UnwrapOr`, and so
+on), a map's value width and key kind, a record's fields and words. The run
+loop matches the op once and looks up no types, except for `OptionEq`,
+which walks its layers. An instruction whose type is not what it needs
+becomes `Op::Fault`, failing as the instruction would. An op is 16 bytes,
+as an instruction is.
+
+Some ops fuse a short run of instructions, of which only the last may
+jump:
 
 | Op | Runs | Steps |
 |---|---|---|
@@ -910,23 +918,37 @@ holds no jump:
 | `GlobalUnwrapOr { at, default }` | `Global` of an `Option<Int>`, `Int(default)`, `UnwrapOr`, reading the tag and value in the store | 3 |
 | `FieldUnwrapOr { at, default }` | `Field` of an `Option<Int>`, `Int(default)`, `UnwrapOr` | 3 |
 | `UnwrapOrInt(default)` | `Int(default)`, `UnwrapOr` of an `Option<Int>` | 2 |
+| `GlobalIsSome`, `GlobalIsNone { at, width, tagged }` | `Global` of an option, `IsSome`/`IsNone`, reading only its tag or word in the store | 2 |
+| `GlobalField { at, field, width }` | `Global` of a record, `Field` (not of an `Option<Int>` that `FieldUnwrapOr` takes) | 2 |
+| `AddInt(n)` … `RemInt(n)` | `Int(n)`, `Add`/`Sub`/`Mul`/`Div`/`Rem` | 2 |
+| `CmpInt(cmp, n)` | `Int(n)`, a comparison | 2 |
+| `Branch { cmp, or, skip }` | a comparison, `And(skip)`/`Or(skip)` | 2 |
+| `BranchInt { cmp, or, skip, n }` | `Int(n)`, a comparison, `And`/`Or` | 3 |
 
 A fused op runs the instructions from its own index, then moves past them.
 The instructions after its first keep their own ops, so a jump that lands
-between them runs them as it would. A fused op charges and checks the stack
-its instructions would one by one (`Run::room`), so `Outcome::memory` and
-the stack faults are unchanged. An error names the instruction that failed:
-an overflow in `AddGlobal`'s `Add` is at its second instruction (`Run::failed`).
-`fused_ops_run_as_their_instructions` checks this. It runs 2 000 random
-programs both fused and one instruction at a time, at many fuels, with the
-store set and unset, and requires the same value, steps, memory, or error
-and labels. Fusing cuts the dispatches of a sheet's typical formula about in
-half: `stage/long` 2.36 → 1.06 µs, `sheet/evaluate` 10.1 → 6.0 µs (perf pass
-B, page `perf-pass-b`).
+between them runs them as it would (`(flag || a < b) && c` lands its `Or`
+on the `And` of `a < b &&`'s `Branch`). A fused op checks and counts the
+stack its instructions would use one by one (`Run::room`), so
+`Outcome::memory` and the stack faults are unchanged. An error names the
+instruction that failed: an overflow in `AddGlobal`'s `Add` is at its
+second instruction (`Run::later`, `Run::failed`).
+`fused_ops_run_as_their_instructions` checks this, and the fuel of section
+6.3. It runs hand-picked programs (each comparison at, below and above its
+operand, alone and branching) and 2 000 random ones both as they run and one
+instruction at a time, each paid for alone (`op::plain`), at many fuels,
+with the store set and unset. It requires the same value, steps, memory, or
+error and labels, and that every fused op ran. Fusing cuts the dispatches
+of a sheet's typical formula about in half (perf pass B, page
+`perf-pass-b`); folding the instructions into ops and the fused ops of pass
+B2 took `stage/long` a further 1.05 µs → 0.83 µs (page `perf-pass-b2`).
 
-`step`, the general instruction, is called from one place in the run loop,
-so it is inlined there. A second call site (a fused op's fallback) made it a
-call and cost `stage/deep` +42%.
+`step`, which runs an op, is called from one place in the run loop, so it is
+inlined there. A second call site (a fused op's fallback) made it a call and
+cost `stage/deep` +42%. The op it runs is read from the table and never
+replaced in the loop: an early version had the fuel check hand back the op
+to run, which kept it in memory and doubled `stage/is_none_16` (60 → 118
+ns) though it ran half the instructions.
 
 ### 6.3 Fuel
 
@@ -955,10 +977,19 @@ An `Int` or a `Bool` is read straight from its word, without the work
 list. Those two `Vec`s were about half of a small program's run
 (`stage/pool` 54 → 31 ns, with the ops).
 
-A fused op (section 6.2) takes the steps of all the instructions it runs at
-once. When fewer are left, its first instruction runs alone as
-`Op::Instr` would, so a run out of fuel stops at the same instruction with
-the same error.
+Steps are paid for a run of ops at once (`Ops::runs`). The run from an op
+is the ops after it, one after another, through the first that may jump
+(`And`, `Or`, `Branch`, `BranchInt`) or spends steps of its own as it runs
+(`List`, `Map`, `Record`, `Min`, `Max`, `Call`, `MapIndex`, `MapGet`). Its
+steps are those of its instructions, so a run that ends has paid exactly
+what one instruction at a time would, and the one that spends more spends
+it with as much left as it would. The loop pays when what it paid is used
+up: at the start, after a jump and after each run. A run may start at any
+op, as one does when a jump lands. When fewer steps are left than the run
+takes, the rest of the program runs one instruction at a time, each paid
+for alone (`Ops::plain`, made then), so a run out of fuel stops at the same
+instruction with the same error. A fused op's first instruction then runs
+alone.
 
 A record `Value` holds its fields as a `Vec` sorted by name, each name
 once (`value::Record`), found by binary search. A read builds it from the

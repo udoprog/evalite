@@ -2988,17 +2988,18 @@ fn repeated_parameters_run() {
     }
 }
 
-/// The ops a program runs as are the instructions it is: run fused and
-/// run one instruction at a time, a program gives the same value, steps
-/// and memory, or the same error at the same instruction, whatever fuel
-/// it has.
+/// The ops a program runs as are the instructions it is: run fused, with
+/// runs of ops paid for at once, and run one instruction at a time, each
+/// paid for alone, a program gives the same value, steps and memory, or
+/// the same error at the same instruction, whatever fuel it has.
 #[test]
 fn fused_ops_run_as_their_instructions() {
-    use crate::op::Op;
+    use std::collections::BTreeSet;
 
     let mut rng = Rng(0xf05e_d0b5);
     let env = env();
     let mut fused = 0;
+    let mut kinds = BTreeSet::new();
 
     let run = |program: &Program, globals: &Globals, fuel: u64| {
         let mut machine = Machine::new(Limits::new().memory(1 << 12).fuel(fuel));
@@ -3015,7 +3016,38 @@ fn fused_ops_run_as_their_instructions() {
         "[bonus, label(1)][1].unwrap_or(2)",
         "9223372036854775807 + wits",
         "wits + wits + wits",
+        "bonus.is_some() && maybe.is_none()",
+        "bonus.is_none() || flag",
+        "specialties.athletics - 1",
+        "m.inner.deep || wits * 3 > 4",
+        "wits / 2 + wits % 3",
+        "wits / 0",
+        "wits % 0",
+        "wits * 4611686018427387904",
+        "-9223372036854775807 - wits",
+        "wits < 3 && flag",
+        "wits == 2 || dexterity != 1",
+        "wits <= dexterity && dexterity >= wits",
+        // The `Or` lands on the `And` of `<` then `&&`, inside its op.
+        "(flag || wits < dexterity) && flag",
+        "(flag || wits < 2) && flag",
     ];
+
+    // Each comparison below, at and above `wits`, which is 2, alone and
+    // then branching, against an `Int` and another value.
+    let compared = ["<", "<=", ">", ">=", "==", "!="]
+        .into_iter()
+        .flat_map(|op| {
+            (1..=3).flat_map(move |n| {
+                [
+                    format!("wits {op} {n}"),
+                    format!("wits {op} {n} && flag"),
+                    format!("wits {op} {n} || flag"),
+                    format!("wits {op} dexterity - {n} && flag"),
+                    format!("(wits + 1) {op} dexterity || !flag"),
+                ]
+            })
+        });
 
     let generated = (0..2_000).map(|_| {
         let ty = rng.pick(&["Int", "Bool", "Option<Int>", "List<Int>"]);
@@ -3023,23 +3055,24 @@ fn fused_ops_run_as_their_instructions() {
         generate(&mut rng, ty, budget)
     });
 
-    for source in sources.into_iter().map(str::to_owned).chain(generated) {
+    let sources = sources.into_iter().map(str::to_owned).chain(compared);
+
+    for source in sources.chain(generated) {
         let program = compile_with(&source, &env, &Options::new().max_depth(10_000)).unwrap();
         let mut plain = program.clone();
-        plain.ops = std::sync::OnceLock::from(
-            program
-                .code
-                .iter()
-                .copied()
-                .map(Op::Instr)
-                .collect::<Vec<_>>(),
-        );
+        plain.ops = std::sync::OnceLock::from(crate::op::plain(&program.types, &program.code));
 
-        if program.ops() == plain.ops() {
-            continue;
+        let ops = &program.ops().ops;
+        let mut any = false;
+
+        for op in ops.iter().filter(|op| op.steps() > 1) {
+            let name = format!("{op:?}");
+            let kind = name.split(['(', ' ']).next().unwrap().to_owned();
+            kinds.insert(kind);
+            any = true;
         }
 
-        fused += 1;
+        fused += usize::from(any);
         let globals = store(&env, &program, &[]);
         let empty = Globals::new(&env);
 
@@ -3055,4 +3088,24 @@ fn fused_ops_run_as_their_instructions() {
     }
 
     assert!(fused > 200, "only {fused} programs had fused ops");
+
+    for kind in [
+        "GlobalUnwrapOr",
+        "AddGlobal",
+        "FieldUnwrapOr",
+        "UnwrapOrInt",
+        "GlobalIsSome",
+        "GlobalIsNone",
+        "GlobalField",
+        "AddInt",
+        "SubInt",
+        "MulInt",
+        "DivInt",
+        "RemInt",
+        "CmpInt",
+        "Branch",
+        "BranchInt",
+    ] {
+        assert!(kinds.contains(kind), "no program ran {kind}: {kinds:?}");
+    }
 }

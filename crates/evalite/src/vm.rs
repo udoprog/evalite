@@ -12,7 +12,7 @@ use crate::globals::Globals;
 use crate::memory::{self, Fuel, Words, WordsMut, count, fault};
 use crate::message::{Context, Fault, Key, Location, MAX_KEY_SHOWN, Message, Op, Root, RunError};
 use crate::op;
-use crate::program::{Constant, HostFunction, Instr, Program, Scalar};
+use crate::program::{Constant, HostFunction, Program, Scalar};
 use crate::types::{TypeId, TypeNode, Types};
 use crate::value::Value;
 use crate::word::Word;
@@ -441,30 +441,35 @@ impl<'a> Run<'a> {
     pub fn run_with(mut self, host: &mut dyn Host) -> Result<Outcome, RunError> {
         let program = self.program;
         let ops = program.ops();
+        let (mut table, mut runs) = (&ops.ops[..], &ops.runs[..]);
         let mut pc = 0usize;
+        // The steps paid for and not yet taken of the run of ops `pc` is in.
+        let mut paid = 0usize;
 
-        while let Some(op) = ops.get(pc) {
-            let instr = match *op {
-                op::Op::Instr(instr) => instr,
-                op => match self.fused(op, pc) {
-                    Ok(Some(next)) => {
-                        pc = next;
-                        continue;
+        while let Some(op) = table.get(pc) {
+            if paid == 0 {
+                let run = runs.get(pc).map_or(1, |run| count32(*run));
+
+                if self.fuel.take(run) {
+                    paid = run;
+                } else {
+                    // Too few steps are left for the run: the rest runs
+                    // one instruction at a time, so it stops where it would.
+                    match self.alone(pc, &mut table, &mut runs) {
+                        Ok(()) => continue,
+                        Err(error) => return Err(self.failed(error, pc)),
                     }
-                    // Too few steps are left to run them together: the
-                    // first runs alone, so the run stops where it would.
-                    Ok(None) => match program.code.get(pc) {
-                        Some(instr) => *instr,
-                        None => return Err(self.failed(fault(Fault::CodeTooLong), pc)),
-                    },
-                    Err(error) => return Err(self.failed(error, pc)),
-                },
-            };
+                }
+            }
 
-            // The one place an instruction runs as it is, so `step` is
-            // inlined here.
-            match self.spend(1).and_then(|()| self.step(instr, pc, host)) {
-                Ok(next) => pc = next,
+            // The one place an op runs, so `step` is inlined here.
+            match self.step(*op, pc, host) {
+                Ok(next) => {
+                    // An op moves past its steps, or jumps further, which
+                    // only the last of a run does.
+                    paid = paid.saturating_sub(next.wrapping_sub(pc));
+                    pc = next;
+                }
                 Err(error) => return Err(self.failed(error, pc)),
             }
         }
@@ -480,6 +485,28 @@ impl<'a> Run<'a> {
                 .saturating_add(count(self.peak_sp))
                 .saturating_add(u64::from(program.memory().constants)),
         })
+    }
+
+    /// Switch to running the program's instructions one at a time, each
+    /// paid for alone, or run out of fuel when that is already so.
+    #[cold]
+    #[inline(never)]
+    fn alone(
+        &mut self,
+        pc: usize,
+        table: &mut &'a [op::Op],
+        runs: &mut &'a [u32],
+    ) -> Result<(), RunError> {
+        let program = self.program;
+        let plain = program.ops().plain(&program.types, &program.code);
+
+        if std::ptr::eq(*table, &plain.ops[..]) {
+            // Spends nothing: fewer steps are left than the one it needs.
+            return self.spend(runs.get(pc).map_or(1, |run| count32(*run)));
+        }
+
+        (*table, *runs) = (&plain.ops, &plain.runs);
+        Ok(())
     }
 
     /// The program's value, left on the stack, spending a step per word
@@ -556,96 +583,6 @@ impl<'a> Run<'a> {
             .context(Message::Running)
     }
 
-    /// Run the op at `pc` that is not a single instruction as it is,
-    /// giving the next pc. It takes a step per instruction it runs, all
-    /// at once, and the stack each would, or gives `None` with nothing
-    /// done when fewer steps are left than it runs. An error in a later
-    /// instruction than its first says which in `failed`.
-    fn fused(&mut self, op: op::Op, pc: usize) -> Result<Option<usize>, RunError> {
-        let steps = op.steps();
-
-        if matches!(op, op::Op::Instr(_)) || !self.fuel.has(steps) {
-            return Ok(None);
-        }
-
-        self.spend(steps)?;
-
-        let word = match op {
-            op::Op::Instr(_) => return Ok(None),
-            op::Op::AddGlobal(at) => {
-                self.room(1)?;
-                let b = self.global(at)?.as_int();
-                let a = self.pop_int()?;
-
-                let Some(sum) = a.checked_add(b) else {
-                    self.failed = 1;
-                    return Err(overflow(Op::Add, a, b));
-                };
-
-                Word::int(sum)
-            }
-            op::Op::GlobalUnwrapOr { at, default } => {
-                self.room(3)?;
-                let at = self.global_at(at)?;
-                let [tag, value] = self
-                    .store
-                    .get(at..)
-                    .and_then(|words| words.first_chunk())
-                    .copied()
-                    .ok_or_else(|| fault(Fault::OutsideMemory))?;
-
-                if tag.as_bool()? {
-                    value
-                } else {
-                    Word::int(default)
-                }
-            }
-            op::Op::FieldUnwrapOr { at, default } => {
-                let (start, len) = self.pop()?.as_reference()?;
-                let at = size(at)?;
-
-                if at.checked_add(2).is_none_or(|end| end > len) {
-                    return Err(fault(Fault::FieldPastRecord));
-                }
-
-                let from = start
-                    .checked_add(at)
-                    .ok_or_else(|| fault(Fault::OutsideMemory))?;
-                let then = from.checked_add(1);
-
-                // An option is all in the store or all in the machine.
-                if then.is_none_or(|then| (from < self.base) != (then < self.base)) {
-                    return Err(fault(Fault::OutsideMemory));
-                }
-
-                self.room(3)?;
-
-                if self.get(Some(from))?.as_bool()? {
-                    self.get(then)?
-                } else {
-                    Word::int(default)
-                }
-            }
-            op::Op::UnwrapOrInt(default) => {
-                self.room(1)?;
-                let value = self.pop()?;
-
-                if self.pop()?.as_bool()? {
-                    value
-                } else {
-                    Word::int(default)
-                }
-            }
-        };
-
-        self.push(word)?;
-
-        Ok(Some(
-            pc.checked_add(steps)
-                .ok_or_else(|| fault(Fault::CodeTooLong))?,
-        ))
-    }
-
     /// Check the stack has room for `n` more words, and count it as used,
     /// as the instructions an op runs together would one by one.
     fn room(&mut self, n: usize) -> Result<(), RunError> {
@@ -681,93 +618,147 @@ impl<'a> Run<'a> {
             .ok_or_else(|| fault(Fault::OutsideMemory))
     }
 
-    /// Run one instruction at `pc`, giving the next.
-    fn step(&mut self, instr: Instr, pc: usize, host: &mut dyn Host) -> Result<usize, RunError> {
-        let next = pc.checked_add(1).ok_or_else(|| fault(Fault::CodeTooLong))?;
-        let types = &self.program.types;
+    /// Charge an error in `result` to the instruction `n` of the op that
+    /// runs, from its first.
+    #[inline]
+    fn later<T, E>(&mut self, n: usize, result: Result<T, E>) -> Result<T, RunError>
+    where
+        RunError: From<E>,
+    {
+        result.map_err(|error| {
+            self.failed = n;
+            error.into()
+        })
+    }
 
-        let push = match instr {
-            Instr::Int(n) => Word::int(n),
-            Instr::Bool(b) => Word::bool(b),
-            Instr::Const(c) => self.constant(c)?,
-            Instr::Global { at, ty } => match types.width(ty) {
-                // Most values are a word, read straight from the store.
-                1 => self.global(at)?,
-                width => {
-                    let at = self.global_at(at)?;
-                    self.push_from(at, width)?;
-                    return Ok(next);
-                }
-            },
-            Instr::Neg => {
+    /// The pc `n` instructions after `pc`.
+    #[inline]
+    fn after(pc: usize, n: usize) -> Result<usize, RunError> {
+        pc.checked_add(n).ok_or_else(|| fault(Fault::CodeTooLong))
+    }
+
+    /// `And(skip)` or, with `or`, `Or(skip)` of `top`, whose next
+    /// instruction is at `next`, giving the pc after it.
+    #[inline]
+    fn branch(&mut self, top: bool, or: bool, skip: u32, next: usize) -> Result<usize, RunError> {
+        if top != or {
+            return Ok(next);
+        }
+
+        self.push(Word::bool(top))?;
+
+        usize::try_from(skip)
+            .ok()
+            .and_then(|skip| next.checked_add(skip))
+            .ok_or_else(|| fault(Fault::JumpPastEnd))
+    }
+
+    /// Push the field of `width` words `at` words into the record
+    /// `reference` refers to.
+    fn field(&mut self, reference: Word, at: u32, width: usize) -> Result<(), RunError> {
+        let (start, len) = reference.as_reference()?;
+        let at = size(at)?;
+
+        if at.checked_add(width).is_none_or(|end| end > len) {
+            return Err(fault(Fault::FieldPastRecord));
+        }
+
+        let from = start
+            .checked_add(at)
+            .ok_or_else(|| fault(Fault::OutsideMemory))?;
+        self.push_from(from, width)
+    }
+
+    /// The two `Int`s on top of the stack, popped, the deeper first.
+    #[inline]
+    fn pop_ints(&mut self) -> Result<(i64, i64), RunError> {
+        let b = self.pop_int()?;
+        let a = self.pop_int()?;
+        Ok((a, b))
+    }
+
+    /// Run the op at `pc`, giving the next pc. A fused op that fails in a
+    /// later instruction than its first says which in `failed`.
+    fn step(&mut self, op: op::Op, pc: usize, host: &mut dyn Host) -> Result<usize, RunError> {
+        use op::Op as O;
+
+        let next = pc.checked_add(1).ok_or_else(|| fault(Fault::CodeTooLong))?;
+
+        let push = match op {
+            O::Int(n) => Word::int(n),
+            O::Bool(b) => Word::bool(b),
+            O::Const(c) => self.constant(c)?,
+            // Most values are a word, read straight from the store.
+            O::Global(at) => self.global(at)?,
+            O::GlobalWide { at, width } => {
+                let at = self.global_at(at)?;
+                self.push_from(at, width)?;
+                return Ok(next);
+            }
+            O::Neg => {
                 let a = self.pop_int()?;
                 Word::int(a.checked_neg().ok_or_else(|| overflow(Op::Neg, a, 0))?)
             }
-            Instr::Abs => {
+            O::Abs => {
                 let a = self.pop_int()?;
                 Word::int(a.checked_abs().ok_or_else(|| overflow(Op::Abs, a, 0))?)
             }
-            Instr::Not => Word::bool(!self.pop_bool()?),
-            Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Rem => {
-                let b = self.pop_int()?;
-                let a = self.pop_int()?;
-                Word::int(arithmetic(instr, a, b)?)
+            O::Not => Word::bool(!self.pop_bool()?),
+            O::Add => {
+                let (a, b) = self.pop_ints()?;
+                Word::int(arithmetic(Op::Add, a, b)?)
             }
-            Instr::Lt | Instr::Le | Instr::Gt | Instr::Ge => {
-                let b = self.pop_int()?;
-                let a = self.pop_int()?;
+            O::Sub => {
+                let (a, b) = self.pop_ints()?;
+                Word::int(arithmetic(Op::Sub, a, b)?)
+            }
+            O::Mul => {
+                let (a, b) = self.pop_ints()?;
+                Word::int(arithmetic(Op::Mul, a, b)?)
+            }
+            O::Div => {
+                let (a, b) = self.pop_ints()?;
+                Word::int(arithmetic(Op::Div, a, b)?)
+            }
+            O::Rem => {
+                let (a, b) = self.pop_ints()?;
+                Word::int(arithmetic(Op::Rem, a, b)?)
+            }
+            O::Lt | O::Le | O::Gt | O::Ge | O::Eq | O::Ne => {
+                let (a, b) = self.pop_ints()?;
 
-                Word::bool(match instr {
-                    Instr::Lt => a < b,
-                    Instr::Le => a <= b,
-                    Instr::Gt => a > b,
-                    _ => a >= b,
+                Word::bool(match op {
+                    O::Lt => a < b,
+                    O::Le => a <= b,
+                    O::Gt => a > b,
+                    O::Ge => a >= b,
+                    O::Eq => a == b,
+                    _ => a != b,
                 })
             }
-            Instr::Eq | Instr::Ne => {
-                let b = self.pop()?;
-                let a = self.pop()?;
-                Word::bool((a == b) == matches!(instr, Instr::Eq))
-            }
-            Instr::OptionEq(option) | Instr::OptionNe(option) => {
+            O::OptionEq(option) | O::OptionNe(option) => {
+                let types = &self.program.types;
                 let width = types.width(option);
                 let b = self.below(width)?;
                 let a = self.below(width.saturating_mul(2))?;
                 let same = self.same_option(types, option, a, b, width)?;
                 self.drop_words(width.saturating_mul(2))?;
-                Word::bool(same == matches!(instr, Instr::OptionEq(..)))
+                Word::bool(same == matches!(op, O::OptionEq(..)))
             }
-            Instr::And(skip) | Instr::Or(skip) => {
+            O::And(skip) => {
                 let top = self.pop_bool()?;
-                let decides = top == matches!(instr, Instr::Or(..));
-
-                if !decides {
-                    return Ok(next);
-                }
-
-                self.push(Word::bool(top))?;
-
-                return usize::try_from(skip)
-                    .ok()
-                    .and_then(|skip| next.checked_add(skip))
-                    .ok_or_else(|| fault(Fault::JumpPastEnd));
+                return self.branch(top, false, skip, next);
             }
-            Instr::Field { at, ty } => {
-                let (start, len) = self.pop()?.as_reference()?;
-                let width = types.width(ty);
-                let at = size(at)?;
-
-                if at.checked_add(width).is_none_or(|end| end > len) {
-                    return Err(fault(Fault::FieldPastRecord));
-                }
-
-                let from = start
-                    .checked_add(at)
-                    .ok_or_else(|| fault(Fault::OutsideMemory))?;
-                self.push_from(from, width)?;
+            O::Or(skip) => {
+                let top = self.pop_bool()?;
+                return self.branch(top, true, skip, next);
+            }
+            O::Field { at, width } => {
+                let reference = self.pop()?;
+                self.field(reference, at, width)?;
                 return Ok(next);
             }
-            Instr::Index(entry) => {
+            O::Index(width) => {
                 let i = self.pop_int()?;
                 let (start, len) = self.pop()?.as_reference()?;
 
@@ -781,19 +772,16 @@ impl<'a> Run<'a> {
                         })
                     })?;
 
-                self.push_entry(start, at, types.width(entry))?;
+                self.push_entry(start, at, width)?;
                 return Ok(next);
             }
-            Instr::Get(entry) => {
+            O::Get { width, tagged } => {
                 let i = self.pop_int()?;
                 let (start, len) = self.pop()?.as_reference()?;
                 let at = usize::try_from(i).ok().filter(|at| *at < len);
 
                 // An option of the entry: tagged when the entry has no
                 // niche, else the entry's one word or `Word::NONE`.
-                let width = types.width(entry);
-                let tagged = !types.has_niche(entry);
-
                 match at {
                     Some(at) => {
                         if tagged {
@@ -808,12 +796,12 @@ impl<'a> Run<'a> {
 
                 return Ok(next);
             }
-            Instr::List { len, entry } => {
+            O::List { len, width } => {
                 let n = size(len)?;
                 self.spend(n)?;
 
                 let words = n
-                    .checked_mul(types.width(entry))
+                    .checked_mul(width)
                     .ok_or_else(|| fault(Fault::ListTooLarge))?;
                 let top = self
                     .sp
@@ -833,17 +821,12 @@ impl<'a> Run<'a> {
                 self.sp = top;
                 Word::reference(at, n)?
             }
-            Instr::Map { keys, map } => {
-                let Some(TypeNode::Map { value, .. }) = types.get(map) else {
-                    return Err(fault(Fault::NoSuchType));
-                };
-
+            O::Map { keys, width } => {
                 // The keys are in key order, as the verifier checks, and the
                 // values above each other on the stack in that order.
                 let (keys, n) = self.constant(keys)?.as_reference()?;
                 self.spend(n)?;
 
-                let width = types.width(*value);
                 let stride = width
                     .checked_add(1)
                     .ok_or_else(|| fault(Fault::ListTooLarge))?;
@@ -885,15 +868,10 @@ impl<'a> Run<'a> {
                 self.sp = top;
                 Word::reference(at, n)?
             }
-            Instr::Record(record) => {
-                let Some(TypeNode::Record(fields)) = types.get(record) else {
-                    return Err(fault(Fault::NoSuchType));
-                };
-
+            O::Record { fields, words } => {
                 // Its fields are above each other on the stack in name
                 // order, as they lie in the record.
-                self.spend(fields.len())?;
-                let words = types.record_len(record);
+                self.spend(size(fields)?)?;
                 let top = self
                     .sp
                     .checked_sub(words)
@@ -912,14 +890,14 @@ impl<'a> Run<'a> {
                 self.sp = top;
                 Word::reference(at, words)?
             }
-            Instr::Min(n) | Instr::Max(n) => {
+            O::Min(n) | O::Max(n) => {
                 self.spend(size(n)?)?;
                 let mut best = self.pop_int()?;
 
                 for _ in 1..n {
                     let a = self.pop_int()?;
 
-                    best = if matches!(instr, Instr::Min(..)) {
+                    best = if matches!(op, O::Min(..)) {
                         best.min(a)
                     } else {
                         best.max(a)
@@ -928,7 +906,7 @@ impl<'a> Run<'a> {
 
                 Word::int(best)
             }
-            Instr::Clamp => {
+            O::Clamp => {
                 let high = self.pop_int()?;
                 let low = self.pop_int()?;
                 let value = self.pop_int()?;
@@ -939,103 +917,103 @@ impl<'a> Run<'a> {
 
                 Word::int(value.clamp(low, high))
             }
-            Instr::UnwrapOr(option) => {
-                if let Some(width) = types.tagged(option) {
-                    // The option's tag, its value and the default, each
-                    // value `width` words: the one kept moves over the tag.
-                    let tag = self.below(width.saturating_mul(2).saturating_add(1))?;
-                    let keep = if self.get(Some(tag))?.as_bool()? {
-                        tag.saturating_add(1)
-                    } else {
-                        tag.saturating_add(1).saturating_add(width)
-                    };
+            O::UnwrapOrTagged(width) => {
+                // The option's tag, its value and the default, each value
+                // `width` words: the one kept moves over the tag.
+                let tag = self.below(width.saturating_mul(2).saturating_add(1))?;
+                let keep = if self.get(Some(tag))?.as_bool()? {
+                    tag.saturating_add(1)
+                } else {
+                    tag.saturating_add(1).saturating_add(width)
+                };
 
-                    self.move_down(keep, tag, width)?;
-                    return Ok(next);
-                }
-
+                self.move_down(keep, tag, width)?;
+                return Ok(next);
+            }
+            O::UnwrapOr => {
                 let default = self.pop()?;
                 let value = self.pop()?;
                 if value.is_none() { default } else { value }
             }
-            Instr::Unwrap(option) => {
-                if let Some(width) = types.tagged(option) {
-                    let tag = self.below(width.saturating_add(1))?;
+            O::UnwrapTagged(width) => {
+                let tag = self.below(width.saturating_add(1))?;
 
-                    if !self.get(Some(tag))?.as_bool()? {
-                        return Err(RunError::new(Message::UnwrapNone));
-                    }
-
-                    self.move_down(tag.saturating_add(1), tag, width)?;
-                    return Ok(next);
+                if !self.get(Some(tag))?.as_bool()? {
+                    return Err(RunError::new(Message::UnwrapNone));
                 }
 
-                Some(self.pop()?)
-                    .filter(|value| !value.is_none())
-                    .ok_or_else(|| RunError::new(Message::UnwrapNone))?
-            }
-            Instr::IsSome(option) | Instr::IsNone(option) => {
-                let none = if let Some(width) = types.tagged(option) {
-                    let tag = self.below(width.saturating_add(1))?;
-                    let present = self.get(Some(tag))?.as_bool()?;
-                    self.drop_words(width.saturating_add(1))?;
-                    !present
-                } else {
-                    self.pop()?.is_none()
-                };
-
-                Word::bool(none == matches!(instr, Instr::IsNone(..)))
-            }
-            Instr::Some(option) => {
-                // A tagged option's tag goes below its value; any other's
-                // value is its own present option.
-                if let Some(width) = types.tagged(option) {
-                    let value = self.below(width)?;
-                    self.reserve(1)?;
-                    self.copy(value, width, value.saturating_add(1))?;
-                    self.put(Some(value), Word::present(true))?;
-                }
-
+                self.move_down(tag.saturating_add(1), tag, width)?;
                 return Ok(next);
             }
-            Instr::None(option) => {
-                match types.tagged(option) {
-                    Some(width) => self.push_absent(width)?,
-                    None => self.push(Word::NONE)?,
-                }
-
+            O::Unwrap => Some(self.pop()?)
+                .filter(|value| !value.is_none())
+                .ok_or_else(|| RunError::new(Message::UnwrapNone))?,
+            O::IsSomeTagged(width) | O::IsNoneTagged(width) => {
+                let tag = self.below(width.saturating_add(1))?;
+                let present = self.get(Some(tag))?.as_bool()?;
+                self.drop_words(width.saturating_add(1))?;
+                Word::bool(present == matches!(op, O::IsSomeTagged(..)))
+            }
+            O::IsSome => Word::bool(!self.pop()?.is_none()),
+            O::IsNone => Word::bool(self.pop()?.is_none()),
+            // A tagged option's tag goes below its value; any other's value
+            // is its own present option.
+            O::Some => return Ok(next),
+            O::SomeTagged(width) => {
+                let value = self.below(width)?;
+                self.reserve(1)?;
+                self.copy(value, width, value.saturating_add(1))?;
+                self.put(Some(value), Word::present(true))?;
                 return Ok(next);
             }
-            Instr::Empty(_) => {
+            O::None => Word::NONE,
+            O::NoneTagged(width) => {
+                self.push_absent(width)?;
+                return Ok(next);
+            }
+            O::Empty => {
                 // An empty list or map takes no words; where it points is
                 // never read.
                 let at = self.alloc(0)?;
                 Word::reference(at, 0)?
             }
-            Instr::Len => {
+            O::Len => {
                 let (_, len) = self.pop()?.as_reference()?;
                 Word::int(i64::try_from(len).map_err(|_| fault(Fault::ListTooLongToCount))?)
             }
-            Instr::Call(f) => {
+            O::Call(f) => {
                 self.call(f, host)?;
                 return Ok(next);
             }
-            Instr::MapIndex(map) | Instr::MapIndexHex(map) | Instr::MapGet(map) => {
-                let Some(TypeNode::Map { key, value }) = types.get(map) else {
-                    return Err(fault(Fault::NoSuchType));
-                };
-
-                let strings = matches!(types.get(*key), Some(TypeNode::String));
-                let width = types.width(*value);
-                let tagged = !types.has_niche(*value);
-
+            O::MapIndex {
+                width,
+                strings,
+                hex,
+            } => {
                 let needle = self.pop()?;
                 let (start, len) = self.pop()?.as_reference()?;
-                let found = self.find_key(start, len, width, needle, strings)?;
 
-                match (instr, found) {
-                    (_, Some(at)) => {
-                        if tagged && matches!(instr, Instr::MapGet(..)) {
+                let Some(at) = self.find_key(start, len, width, needle, strings)? else {
+                    return Err(self.no_such_key(needle, strings, hex));
+                };
+
+                let from = at
+                    .checked_add(1)
+                    .ok_or_else(|| fault(Fault::OutsideMemory))?;
+                self.push_from(from, width)?;
+                return Ok(next);
+            }
+            O::MapGet {
+                width,
+                strings,
+                tagged,
+            } => {
+                let needle = self.pop()?;
+                let (start, len) = self.pop()?.as_reference()?;
+
+                match self.find_key(start, len, width, needle, strings)? {
+                    Some(at) => {
+                        if tagged {
                             self.push(Word::present(true))?;
                         }
 
@@ -1044,32 +1022,182 @@ impl<'a> Run<'a> {
                             .ok_or_else(|| fault(Fault::OutsideMemory))?;
                         self.push_from(from, width)?;
                     }
-                    (Instr::MapIndex(..) | Instr::MapIndexHex(..), None) => {
-                        let key = if strings {
-                            let (at, len) = needle.as_reference()?;
-                            // Only as much as the message shows: a key is cut to
-                            // `MAX_KEY_SHOWN` characters of at most 4 bytes, and
-                            // one more byte tells it was cut.
-                            let max = MAX_KEY_SHOWN.saturating_mul(4).saturating_add(4);
-                            Key::string(&memory::string_prefix(self, at, len, max)?)
-                        } else if matches!(instr, Instr::MapIndexHex(..)) {
-                            Key::Hex(needle.as_int())
-                        } else {
-                            Key::Int(needle.as_int())
-                        };
-
-                        return Err(RunError::new(Message::NoSuchKey { key }));
-                    }
-                    (_, None) if tagged => self.push_absent(width)?,
-                    (_, None) => self.push(Word::NONE)?,
+                    None if tagged => self.push_absent(width)?,
+                    None => self.push(Word::NONE)?,
                 }
 
                 return Ok(next);
+            }
+            O::Fault(f) => return Err(fault(f)),
+            O::AddGlobal(at) => {
+                self.room(1)?;
+                let b = self.global(at)?.as_int();
+                let a = self.pop_int()?;
+
+                let Some(sum) = a.checked_add(b) else {
+                    self.failed = 1;
+                    return Err(overflow(Op::Add, a, b));
+                };
+
+                self.push(Word::int(sum))?;
+                return Self::after(pc, 2);
+            }
+            O::GlobalUnwrapOr { at, default } => {
+                self.room(3)?;
+                let at = self.global_at(at)?;
+                let [tag, value] = self
+                    .store
+                    .get(at..)
+                    .and_then(|words| words.first_chunk())
+                    .copied()
+                    .ok_or_else(|| fault(Fault::OutsideMemory))?;
+
+                let word = if tag.as_bool()? {
+                    value
+                } else {
+                    Word::int(default)
+                };
+
+                self.push(word)?;
+                return Self::after(pc, 3);
+            }
+            O::FieldUnwrapOr { at, default } => {
+                let (start, len) = self.pop()?.as_reference()?;
+                let at = size(at)?;
+
+                if at.checked_add(2).is_none_or(|end| end > len) {
+                    return Err(fault(Fault::FieldPastRecord));
+                }
+
+                let from = start
+                    .checked_add(at)
+                    .ok_or_else(|| fault(Fault::OutsideMemory))?;
+                let then = from.checked_add(1);
+
+                // An option is all in the store or all in the machine.
+                if then.is_none_or(|then| (from < self.base) != (then < self.base)) {
+                    return Err(fault(Fault::OutsideMemory));
+                }
+
+                self.room(3)?;
+
+                let word = if self.get(Some(from))?.as_bool()? {
+                    self.get(then)?
+                } else {
+                    Word::int(default)
+                };
+
+                self.push(word)?;
+                return Self::after(pc, 3);
+            }
+            O::UnwrapOrInt(default) => {
+                self.room(1)?;
+                let value = self.pop()?;
+
+                let word = if self.pop()?.as_bool()? {
+                    value
+                } else {
+                    Word::int(default)
+                };
+
+                self.push(word)?;
+                return Self::after(pc, 2);
+            }
+            O::GlobalIsSome { at, width, tagged } | O::GlobalIsNone { at, width, tagged } => {
+                let at = self.global_at(at)?;
+                let width = size(width)?;
+                let first = at
+                    .checked_add(width)
+                    .and_then(|end| self.store.get(at..end))
+                    .and_then(|words| words.first())
+                    .copied()
+                    .ok_or_else(|| fault(Fault::OutsideMemory))?;
+                self.room(width)?;
+
+                let present = if tagged {
+                    let present = first.as_bool();
+                    self.later(1, present)?
+                } else {
+                    !first.is_none()
+                };
+
+                self.push(Word::bool(present == matches!(op, O::GlobalIsSome { .. })))?;
+                return Self::after(pc, 2);
+            }
+            O::GlobalField { at, field, width } => {
+                let reference = self.global(at)?;
+                self.room(1)?;
+                let width = size(width)?;
+                let pushed = self.field(reference, field, width);
+                self.later(1, pushed)?;
+                return Self::after(pc, 2);
+            }
+            O::AddInt(n) | O::SubInt(n) | O::MulInt(n) | O::DivInt(n) | O::RemInt(n) => {
+                self.room(1)?;
+                let a = self.pop_int()?;
+                let kind = match op {
+                    O::AddInt(_) => Op::Add,
+                    O::SubInt(_) => Op::Sub,
+                    O::MulInt(_) => Op::Mul,
+                    O::DivInt(_) => Op::Div,
+                    _ => Op::Rem,
+                };
+
+                let value = arithmetic(kind, a, n);
+                let value = self.later(1, value)?;
+                self.push(Word::int(value))?;
+                return Self::after(pc, 2);
+            }
+            O::CmpInt(cmp, n) => {
+                self.room(1)?;
+                let a = self.pop_int()?;
+                self.push(Word::bool(cmp.test(a, n)))?;
+                return Self::after(pc, 2);
+            }
+            O::Branch { cmp, or, skip } => {
+                let (a, b) = self.pop_ints()?;
+                let next = Self::after(pc, 2)?;
+                let jumped = self.branch(cmp.test(a, b), or, skip, next);
+                return self.later(1, jumped);
+            }
+            O::BranchInt { cmp, or, skip, n } => {
+                self.room(1)?;
+                let a = self.pop_int()?;
+                let next = Self::after(pc, 3)?;
+                let jumped = self.branch(cmp.test(a, n), or, skip, next);
+                return self.later(2, jumped);
             }
         };
 
         self.push(push)?;
         Ok(next)
+    }
+
+    /// The error of a map with no key `needle`.
+    #[cold]
+    #[inline(never)]
+    fn no_such_key(&self, needle: Word, strings: bool, hex: bool) -> RunError {
+        let key = if strings {
+            // Only as much as the message shows: a key is cut to
+            // `MAX_KEY_SHOWN` characters of at most 4 bytes, and one more
+            // byte tells it was cut.
+            let max = MAX_KEY_SHOWN.saturating_mul(4).saturating_add(4);
+            let shown = needle
+                .as_reference()
+                .map_err(RunError::from)
+                .and_then(|(at, len)| memory::string_prefix(self, at, len, max));
+
+            match shown {
+                Ok(shown) => Key::string(&shown),
+                Err(error) => return error,
+            }
+        } else if hex {
+            Key::Hex(needle.as_int())
+        } else {
+            Key::Int(needle.as_int())
+        };
+
+        RunError::new(Message::NoSuchKey { key })
     }
 
     /// Where the entry of key `needle` starts in the map of `len` entries
@@ -1465,13 +1593,13 @@ impl WordsMut for Run<'_> {
     }
 }
 
-fn arithmetic(instr: Instr, a: i64, b: i64) -> Result<i64, RunError> {
-    let (op, value) = match instr {
-        Instr::Add => (Op::Add, a.checked_add(b)),
-        Instr::Sub => (Op::Sub, a.checked_sub(b)),
-        Instr::Mul => (Op::Mul, a.checked_mul(b)),
-        Instr::Div => (Op::Div, a.checked_div(b)),
-        _ => (Op::Rem, a.checked_rem(b)),
+fn arithmetic(op: Op, a: i64, b: i64) -> Result<i64, RunError> {
+    let value = match op {
+        Op::Add => a.checked_add(b),
+        Op::Sub => a.checked_sub(b),
+        Op::Mul => a.checked_mul(b),
+        Op::Div => a.checked_div(b),
+        _ => a.checked_rem(b),
     };
 
     match value {
@@ -1491,6 +1619,11 @@ fn overflow(op: Op, a: i64, b: i64) -> RunError {
 
 fn index<T>(items: &[T], at: u32) -> Option<&T> {
     items.get(usize::try_from(at).ok()?)
+}
+
+/// A run's steps, which fit a `usize` wherever a run can be counted.
+fn count32(n: u32) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
 }
 
 fn size(n: u32) -> Result<usize, RunError> {

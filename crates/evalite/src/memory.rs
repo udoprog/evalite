@@ -112,10 +112,16 @@ impl Fuel {
         self.fuel.saturating_sub(self.left)
     }
 
-    /// Whether `steps` steps are left.
+    /// Take `steps` steps if that many are left, else take none.
     #[inline]
-    pub(crate) fn has(&self, steps: usize) -> bool {
-        count(steps) <= self.left
+    pub(crate) fn take(&mut self, steps: usize) -> bool {
+        match self.left.checked_sub(count(steps)) {
+            Some(left) => {
+                self.left = left;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Take `steps` steps, or fail with nothing taken when fewer are left.
