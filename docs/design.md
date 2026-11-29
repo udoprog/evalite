@@ -1354,20 +1354,42 @@ the number alone and checks it before it decodes the body, so bytes of a
 later format whose body changed layout are refused as `WrongFormat`, not
 `NotDecoded`.
 
-**Programs:** `Program::to_bytes`/`from_bytes`, `FORMAT` = 12 (4 added `Map`,
+**Programs:** `Program::to_bytes`/`from_bytes`, `FORMAT` = 14 (4 added `Map`,
 5 map literals, 6 each global's slot and the layout fingerprint, 7 dropped
 `Memory::globals`, as a program's values are in the store, not the
 machine, 8 moved the number ahead of the body, 9 added `Some` and `None`, 10 added
-`Empty`, 11 added `Record`, 12 added `OptionEq` and `OptionNe`). The body is
+`Empty`, 11 added `Record`, 12 added `OptionEq` and `OptionNe`, 13 added
+`MapIndexHex`, 14 stored the code as one byte string). The body is
 `Stored { types, constants, globals, functions, code, result, memory, layout }`,
 where each global is (name, type, slot). `layout` is last, so a length
 prefix's offset doesn't depend on its varint width.
+
+`code` is one byte string (`bytecode.rs`), not a musli value per
+instruction. Each instruction is an opcode byte, then its operands,
+little-endian, as many bytes as the opcode says: none (`Add`, `Len`, ...),
+a `Bool`'s one byte (0 or 1), one `u32` or type id (`Const`, `And`,
+`Get`, ...), two (`Global`, `Field`, `List`, `Map`), or an `Int`'s
+`i64`, so 1, 2, 5 or 9 bytes. A first pass checks every opcode and that
+the last instruction ends with the bytes, and counts them, so the code is
+allocated once at its size; a second makes the instructions. Any other
+opcode, a `Bool` byte other than 0 or 1, or bytes ending inside an
+instruction is `NotDecoded`, naming the instruction ("instruction 3 has no
+opcode 255"). Every operand value decodes; what it refers to (types,
+constants, globals, functions, jumps) is the verifier's to check, as
+before. Every byte string that decodes writes back as the same bytes.
+Decoding instructions one musli enum at a time was most of `from_bytes`
+on code-heavy programs. FORMAT 14 took `stage/long/from_bytes` 16.6 →
+11.6 µs (−30%) and `sheet/from_bytes` 150 → 139 µs (−8%). In exchange,
+stored code is about 1.4 times larger, as operands are no longer varints:
+5.5 bytes an instruction on a 370-term sum, against 3.9 (card c0dfc19b,
+page `perf-pass-b4`).
+
 `from_bytes`:
 
 1. decodes the number (`NotDecoded` on failure) and requires
    `format == FORMAT` exactly (`WrongFormat`): older programs are
    recompiled, not migrated;
-2. decodes the body (`NotDecoded`);
+2. decodes the body (`NotDecoded`), the code as above;
 3. checks the type table (`Types::from_stored`, section 4);
 4. runs the full verifier (section 3.5);
 5. requires the declared `memory` to equal the computed memory

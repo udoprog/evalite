@@ -10,7 +10,7 @@ use crate::op::Op;
 use crate::types::{FxBuildHasher, TypeId, TypeNode, Types, is_value_name};
 
 /// The version of the stored form [`Program::to_bytes`] writes.
-pub(crate) const FORMAT: u32 = 13;
+pub(crate) const FORMAT: u32 = 14;
 
 /// How many nodes the globals' and host functions' types may have
 /// together, each written out in full, as [`Program::globals`] and
@@ -250,6 +250,7 @@ pub(crate) struct Stored {
     pub(crate) constants: Vec<Constant>,
     pub(crate) globals: Vec<Global>,
     pub(crate) functions: Vec<HostFunction>,
+    #[musli(with = crate::bytecode)]
     pub(crate) code: Vec<Instr>,
     pub(crate) result: TypeId,
     pub(crate) memory: Memory,

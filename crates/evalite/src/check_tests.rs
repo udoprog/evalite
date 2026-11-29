@@ -2177,6 +2177,194 @@ fn random_corruption() {
     }
 }
 
+/// [`Stored`] with its code as the bytes it is stored as, to write code
+/// that does not decode.
+#[derive(Clone, musli::Encode)]
+struct RawStored {
+    types: Vec<TypeNode>,
+    constants: Vec<Constant>,
+    globals: Vec<Global>,
+    functions: Vec<HostFunction>,
+    #[musli(bytes)]
+    code: Vec<u8>,
+    result: TypeId,
+    memory: Memory,
+    layout: u64,
+}
+
+impl RawStored {
+    /// The stored form of `source`, and where each instruction starts in
+    /// its code, then where the code ends.
+    fn of(source: &str) -> (Self, Vec<usize>) {
+        let stored = stored(source);
+        let mut starts = vec![0];
+
+        for instr in &stored.code {
+            let width = crate::bytecode::write(std::slice::from_ref(instr)).len();
+            starts.push(starts.last().unwrap() + width);
+        }
+
+        let raw = Self {
+            types: stored.types,
+            constants: stored.constants,
+            globals: stored.globals,
+            functions: stored.functions,
+            code: crate::bytecode::write(&stored.code),
+            result: stored.result,
+            memory: stored.memory,
+            layout: stored.layout,
+        };
+
+        (raw, starts)
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        crate::framed::to_bytes(FORMAT, self).unwrap()
+    }
+
+    /// Why it does not decode, as the decoder says.
+    fn not_decoded(&self) -> String {
+        match Program::from_bytes(&self.bytes()) {
+            Err(error) if *error.message() == Message::NotDecoded => {
+                std::error::Error::source(&error).unwrap().to_string()
+            }
+            other => panic!("expected bytes that do not decode, found {other:?}"),
+        }
+    }
+}
+
+/// The code of a stored program is checked as bytes: every opcode and
+/// operand, and where it ends, before the verifier checks what it does.
+#[test]
+fn malformed_code_bytes() {
+    let source = "wits + [2, 3].get(1).unwrap_or(0) + count(health) + specialties.athletics";
+    let (raw, starts) = RawStored::of(source);
+    let program = compile(source, &env()).unwrap();
+    assert_eq!(raw.bytes(), program.to_bytes().unwrap());
+    assert!(Program::from_bytes(&raw.bytes()).is_ok());
+
+    // An opcode no instruction has, anywhere.
+    for (at, start) in starts[..starts.len() - 1].iter().enumerate() {
+        for op in [43, 0x80, 0xff] {
+            let mut bad = raw.clone();
+            bad.code[*start] = op;
+            assert!(
+                bad.not_decoded()
+                    .contains(&format!("instruction {at} has no opcode {op}")),
+                "{}",
+                bad.not_decoded()
+            );
+        }
+    }
+
+    // Code cut short: inside an instruction it does not decode, and at the
+    // end of one it decodes to the instructions before, which the verifier
+    // refuses unless they are a program of their own.
+    for len in 0..raw.code.len() {
+        let mut short = raw.clone();
+        short.code.truncate(len);
+
+        match starts.iter().position(|start| *start == len) {
+            Some(at) => match Program::from_bytes(&short.bytes()) {
+                Ok(loaded) => assert_eq!(loaded.code, program.code[..at]),
+                Err(error) => {
+                    assert!(matches!(error.message(), Message::Invalid(..)), "{error:#}");
+                }
+            },
+            None => {
+                let at = starts.iter().rposition(|start| *start < len).unwrap();
+                assert!(
+                    short
+                        .not_decoded()
+                        .contains(&format!("the code ends inside instruction {at}")),
+                    "{len}: {}",
+                    short.not_decoded()
+                );
+            }
+        }
+    }
+
+    // A `Bool` is 0 or 1.
+    let (mut not, _) = RawStored::of("!true");
+    assert_eq!(not.code[..2], [16, 1]);
+    assert!(Program::from_bytes(&not.bytes()).is_ok());
+
+    for byte in [2, 0x80, 0xff] {
+        not.code[1] = byte;
+        assert!(
+            not.not_decoded()
+                .contains("instruction 0 has a malformed operand"),
+        );
+    }
+
+    // Each operand at its largest decodes, and is out of range for the
+    // verifier, whichever instruction holds it.
+    let mut checked = 0;
+
+    for (at, instr) in program.code.iter().enumerate() {
+        if matches!(instr, Instr::Int(_) | Instr::Bool(_)) {
+            continue;
+        }
+
+        let (start, end) = (starts[at], starts[at + 1]);
+
+        for operand in (start + 1..end).step_by(4) {
+            let mut wide = raw.clone();
+            wide.code[operand..operand + 4].fill(0xff);
+
+            match Program::from_bytes(&wide.bytes()) {
+                Err(error) if matches!(error.message(), Message::Invalid(..)) => checked += 1,
+                other => panic!("{instr:?} at {operand}: {other:?}"),
+            }
+        }
+    }
+
+    assert!(checked >= 8, "{checked}");
+}
+
+/// Garbled code either is refused or loads as code that is stored as
+/// those same bytes.
+#[test]
+fn garbled_code_bytes() {
+    let mut rng = Rng(0xb17e_c0de);
+    let (mut refused, mut loaded) = (0, 0);
+
+    for source in [
+        "[10, 11, 12, 13].get(blood_potency).unwrap_or(0) + count(health, 2)",
+        "flag && (wits > 1 || !maybe.unwrap_or(false))",
+        r#"[[wits], [1, 2]][0][0] + m["Brawl (bar)"] + chart(1, "Essence")"#,
+    ] {
+        let (raw, _) = RawStored::of(source);
+
+        for _ in 0..3_000 {
+            let mut garbled = raw.clone();
+
+            for _ in 0..1 + rng.below(3) {
+                let at = rng.below(garbled.code.len());
+                garbled.code[at] = rng.next() as u8;
+            }
+
+            let bytes = garbled.bytes();
+
+            match Program::from_bytes(&bytes) {
+                Ok(program) => {
+                    assert_eq!(program.to_bytes().unwrap(), bytes);
+                    loaded += 1;
+                }
+                Err(error) => {
+                    assert!(
+                        matches!(error.message(), Message::NotDecoded | Message::Invalid(..)),
+                        "{error:#}"
+                    );
+                    refused += 1;
+                }
+            }
+        }
+    }
+
+    assert!(refused > 1_000 && loaded > 100, "{refused} {loaded}");
+}
+
 /// A random well-typed expression of type `ty`: Int, Bool, Option<Int> or
 /// List<Int>. Operands of operators are parenthesized so precedence never
 /// changes what was built.

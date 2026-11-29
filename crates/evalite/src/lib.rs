@@ -760,6 +760,7 @@
 #![deny(missing_docs)]
 #![deny(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
+mod bytecode;
 mod check;
 mod complete;
 mod debug;
