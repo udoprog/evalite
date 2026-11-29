@@ -7,12 +7,13 @@
 //! Every walk uses an explicit work list, never recursion, and visits each
 //! part of a value once: values are trees, so no part is reached twice.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use crate::message::{Fault, Found, Key, Message, Root, RunError, Seg};
 use crate::types::{TypeId, TypeNode, Types};
 use crate::value::{Name, Record, Repr, Value, key_order};
-use crate::word::Word;
+use crate::word::{self, Word};
 
 /// Memory values are read from.
 pub(crate) trait Words {
@@ -21,12 +22,21 @@ pub(crate) trait Words {
 
     /// One past the last word that may be read.
     fn end(&self) -> usize;
+
+    /// The `n` words from `at`, when they are inside one part of memory: a
+    /// value's parts never straddle a store and a run's own words.
+    fn slice(&self, at: usize, n: usize) -> Option<&[Word]>;
 }
 
 impl Words for [Word] {
     #[inline]
     fn word(&self, at: usize) -> Option<Word> {
         self.get(at).copied()
+    }
+
+    #[inline]
+    fn slice(&self, at: usize, n: usize) -> Option<&[Word]> {
+        self.get(at..at.checked_add(n)?)
     }
 
     fn end(&self) -> usize {
@@ -105,6 +115,11 @@ impl Fuel {
     /// `fuel` steps, none taken.
     pub(crate) const fn new(fuel: u64) -> Self {
         Self { fuel, left: fuel }
+    }
+
+    /// The steps left.
+    pub(crate) const fn left(&self) -> u64 {
+        self.left
     }
 
     /// The steps taken.
@@ -198,11 +213,52 @@ pub(crate) fn string(
     at: usize,
     len: usize,
 ) -> Result<String, RunError> {
-    inside(words, at, Some(len.div_ceil(8)))?;
-    let mut bytes = Vec::with_capacity(len);
+    str_ref(words, at, len).map(Cow::into_owned)
+}
 
-    for n in 0..len.div_ceil(8) {
-        bytes.extend_from_slice(&get(words, at.checked_add(n))?.as_bytes());
+/// As [`string`], borrowed from `words` where the target packs bytes as
+/// it holds words, little-endian.
+pub(crate) fn str_ref(
+    words: &(impl Words + ?Sized),
+    at: usize,
+    len: usize,
+) -> Result<Cow<'_, str>, RunError> {
+    let packed = words
+        .slice(at, len.div_ceil(8))
+        .ok_or_else(|| fault(Fault::OutsideMemory))?;
+    packed_str(packed, len)
+}
+
+/// The string of the first `len` bytes `packed` holds.
+pub(crate) fn packed_str(packed: &[Word], len: usize) -> Result<Cow<'_, str>, RunError> {
+    #[cfg(target_endian = "little")]
+    {
+        let bytes = word::packed(packed)
+            .get(..len)
+            .ok_or_else(|| fault(Fault::OutsideMemory))?;
+        str::from_utf8(bytes)
+            .map(Cow::Borrowed)
+            .map_err(|_| fault(Fault::NotUtf8))
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    {
+        copy_string(packed, len).map(Cow::Owned)
+    }
+}
+
+/// The string of the first `len` bytes `packed` holds, copied out a word
+/// at a time.
+#[cfg(any(test, not(target_endian = "little")))]
+pub(crate) fn copy_string(packed: &[Word], len: usize) -> Result<String, RunError> {
+    let mut bytes = Vec::with_capacity(packed.len().saturating_mul(8));
+
+    for word in packed {
+        bytes.extend_from_slice(&word.as_bytes());
+    }
+
+    if len > bytes.len() {
+        return Err(fault(Fault::OutsideMemory));
     }
 
     bytes.truncate(len);
@@ -641,10 +697,16 @@ pub(crate) fn read(
     ty: TypeId,
     fuel: &mut Fuel,
 ) -> Result<Value, RunError> {
-    // Most values read are a word, which needs no work list.
+    // Most values read are a word, or a list or a record of words, which
+    // need no work list.
     match types.get(ty) {
         Some(TypeNode::Int) => return Ok(Value::int(get(words, Some(at))?.as_int())),
         Some(TypeNode::Bool) => return Ok(Value::bool(get(words, Some(at))?.as_bool()?)),
+        Some(node @ (TypeNode::List(_) | TypeNode::Record(_))) => {
+            if let Some(value) = flat(words, types, get(words, Some(at))?, node, ty, fuel)? {
+                return Ok(value);
+            }
+        }
         _ => {}
     }
 
@@ -655,8 +717,16 @@ pub(crate) fn read(
         match step {
             Read::Visit(at, ty) => {
                 let word = get(words, Some(at))?;
+                let node = types.get(ty).ok_or_else(|| fault(Fault::NoSuchType))?;
 
-                match types.get(ty).ok_or_else(|| fault(Fault::NoSuchType))? {
+                if matches!(node, TypeNode::List(_) | TypeNode::Record(_))
+                    && let Some(value) = flat(words, types, word, node, ty, fuel)?
+                {
+                    out.push(value);
+                    continue;
+                }
+
+                match node {
                     TypeNode::Option(inner) => {
                         let at = if types.tagged(ty).is_some() {
                             if !word.as_bool()? {
@@ -784,6 +854,81 @@ pub(crate) fn read(
     match (out.pop(), out.is_empty()) {
         (Some(value), true) => Ok(value),
         _ => Err(fault(Fault::ReadAsSeveral)),
+    }
+}
+
+/// The list of `Int`s or `Bool`s, or the record of only those, that `word`
+/// refers to, read in one loop; `None` for a value of any other type. It
+/// spends and checks as [`read`] does.
+#[inline]
+fn flat(
+    words: &(impl Words + ?Sized),
+    types: &Types,
+    word: Word,
+    node: &TypeNode,
+    ty: TypeId,
+    fuel: &mut Fuel,
+) -> Result<Option<Value>, RunError> {
+    let scalar = |ty: TypeId| match types.get(ty) {
+        Some(TypeNode::Int) => Some(false),
+        Some(TypeNode::Bool) => Some(true),
+        _ => None,
+    };
+
+    let value = |word: &Word, is_bool: bool| -> Result<Value, RunError> {
+        if is_bool {
+            Ok(Value::bool(word.as_bool()?))
+        } else {
+            Ok(Value::int(word.as_int()))
+        }
+    };
+
+    match node {
+        TypeNode::List(entry) => {
+            let Some(is_bool) = scalar(*entry) else {
+                return Ok(None);
+            };
+
+            let (start, len) = word.as_reference()?;
+            fuel.spend(len)?;
+            let entries = words
+                .slice(start, len)
+                .ok_or_else(|| fault(Fault::OutsideMemory))?;
+            let items = entries
+                .iter()
+                .map(|word| value(word, is_bool))
+                .collect::<Result<_, _>>()?;
+            Ok(Some(Value(Repr::List(items))))
+        }
+        TypeNode::Record(fields) => {
+            if fields.iter().any(|field| scalar(field.ty).is_none()) {
+                return Ok(None);
+            }
+
+            let (start, len) = word.as_reference()?;
+
+            if len != types.record_len(ty) {
+                return Err(fault(Fault::RecordWrongSize));
+            }
+
+            fuel.spend(len)?;
+            let parts = words
+                .slice(start, len)
+                .ok_or_else(|| fault(Fault::OutsideMemory))?;
+
+            // Each field is a word, so a field's offset is its index.
+            let record = fields
+                .iter()
+                .zip(parts)
+                .map(|(field, word)| {
+                    let is_bool = matches!(types.get(field.ty), Some(TypeNode::Bool));
+                    Ok((Name::Shared(field.name.clone()), value(word, is_bool)?))
+                })
+                .collect::<Result<_, RunError>>()?;
+
+            Ok(Some(Value(Repr::Record(Record::from_sorted(record)))))
+        }
+        _ => Ok(None),
     }
 }
 

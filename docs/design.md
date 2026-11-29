@@ -950,7 +950,13 @@ inlined there. A second call site (a fused op's fallback) made it a call and
 cost `stage/deep` +42%. The op it runs is read from the table and never
 replaced in the loop: an early version had the fuel check hand back the op
 to run, which kept it in memory and doubled `stage/is_none_16` (60 → 118
-ns) though it ran half the instructions.
+ns) though it ran half the instructions. The loop is
+`Run::execute`, which `run_with` and `run_ref_with` both run. It and `step`
+are `#[inline(always)]`, so each of the two has its own loop with `step`
+inlined in it. Left to rustc, `step` became a call (`stage/long` +24%), and
+an `#[inline(never)]` loop shared by the two cost `sheet/evaluate` 5–10%.
+Forcing both inline measured `sheet/evaluate` −8%, `stage/long` −8% and
+`stage/deep` +7% against main b81dd47.
 
 ### 6.3 Fuel
 
@@ -977,7 +983,23 @@ of up to 2^32 words could be read by a single step (a 500k-entry map passed
 `Fuel::UNLIMITED`, as it is bounded by the value the host set.
 An `Int` or a `Bool` is read straight from its word, without the work
 list. Those two `Vec`s were about half of a small program's run
-(`stage/pool` 54 → 31 ns, with the ops).
+(`stage/pool` 54 → 31 ns, with the ops). So is a list of `Int`s or `Bool`s,
+and a record of only those (`memory::flat`), in one loop over its words:
+`read/table`, 64 `Int`s, 457 → 247 ns.
+
+A string is read through `Words::slice`, the words that hold it, from one
+part of memory (no value straddles the store and the machine's words). On a
+little-endian target those words' memory is the string's bytes
+(`word::packed`), so a read is a UTF-8 check and one copy, and
+`ValueRef::string` borrows it with no copy at all. Elsewhere the bytes are
+copied out a word at a time. `string/read/4096` went 392 → 143 ns (the safe
+bulk copy alone: 287 ns). `word::packed` is the crate's one `unsafe` block.
+It reinterprets `&[Word]` as `&[u8]`, which is sound because `Word` is
+`repr(transparent)` over `u64` and `u8` takes any bits at any alignment.
+Its tests (`word::tests`) run under Miri. The UTF-8 check stays: skipping
+it would be sound only if every `String`-typed reference a verified program
+makes points at bytes that came from a `&str`. That holds through the type
+system and every write of the VM, not through one local check.
 
 Steps are paid for a run of ops at once (`Ops::runs`). The run from an op
 is the ops after it, one after another, through the first that may jump
@@ -1206,6 +1228,20 @@ new value), plus a log per block for the free-list map.
 `field`, `key` (a binary search), `index`, `entries` and the like read only
 the words they need, so a host inspecting part of a large value builds no
 `Value` for the rest.
+
+`Run::run_ref` gives a run's value the same way, as an `OutcomeRef` that
+borrows the machine. Its `ValueRef` reads the store's words, then the
+machine's after them (`view::RunWords`), while a store's reads one slice
+(`Mem`). A store's values are trees, but a run's value may refer to one part
+many times (`[grid, grid, grid]`), so a run's `to_value` spends at most the
+fuel the run had left, as `run_with`'s read does, and gives `None` past it.
+The view does not spend fuel itself, so `OutcomeRef::steps` leaves out the
+read. `ValueRef`'s methods are `#[inline]`: without that, a host crate
+calls each one, and the branch on the memory kind put them past rustc's
+automatic cross-crate inlining (`scale/view_sum` +35%). With it,
+`view_key` is 32 → 14 ns. `a_run_read_in_place_is_its_value` checks the
+view against `run_with` over 500 random programs and a set of hand-picked
+ones, at fuels 0 to 39 and unlimited.
 
 **Updates by path** (Globals 3). `set_at(&path, &value)` replaces one part
 of a set value: a record's field, a list's entry, or the value of a map's

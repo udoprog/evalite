@@ -427,6 +427,47 @@ fn read(c: &mut Criterion) {
     group.finish();
 }
 
+/// A result read in place ([`evalite::Run::run_ref`]), each by what a host
+/// reads of it, against `read/*`, which builds the whole value.
+fn read_ref(c: &mut Criterion) {
+    let env = env();
+    let globals = store(&env, &values());
+    let mut group = c.benchmark_group("read_ref");
+    let mut machine = Machine::new(Limits::new());
+
+    type Inspect = fn(evalite::ValueRef<'_>) -> Option<i64>;
+
+    let cases: [(&str, &str, Inspect); 5] = [
+        ("table", "table[10]", |v| v.index(10)?.as_int()),
+        ("table", "table.sum", |v| {
+            v.items().map(|i| i.as_int()).sum()
+        }),
+        ("table", "table.to_value", |v| {
+            v.to_value()?.as_list().map(|l| l.len() as i64)
+        }),
+        ("specialties", "specialties.brawl", |v| {
+            v.field("brawl")?.option()?.map_or(Some(0), |b| b.as_int())
+        }),
+        ("merits", "merits[3]", |v| {
+            v.index(3)?.option()?.map_or(Some(0), |m| m.as_int())
+        }),
+    ];
+
+    for (source, name, inspect) in cases {
+        let prepared = prepare(source, &env, &globals);
+
+        group.bench_with_input(BenchmarkId::from_parameter(name), &prepared, |b, p| {
+            b.iter(|| {
+                let run = machine.load(&p.program, &globals).unwrap();
+                let outcome = run.run_ref_with(&mut host).unwrap();
+                inspect(black_box(outcome.value())).unwrap()
+            })
+        });
+    }
+
+    group.finish();
+}
+
 /// A whole sheet: every computed value of one character, from source, from
 /// stored bytes, and evaluated from compiled programs.
 fn whole_sheet(c: &mut Criterion) {
@@ -555,9 +596,10 @@ fn characterize(c: &mut Criterion) {
 const STRINGS: [usize; 3] = [12, 256, 4096];
 
 /// Reading a string back from a run: `read` loads and runs a program whose
-/// value is a string in the store, and `copy` and `utf8` time the two
-/// parts of reading it on their own, as `memory::string` does them: the
-/// words copied out into bytes, and the bytes checked as UTF-8.
+/// value is a string in the store, `read_ref` reads it in place, and
+/// `copy` and `utf8` time the two parts of reading it on their own, as
+/// `memory::copy_string` does them: the words copied out into bytes, and
+/// the bytes checked as UTF-8.
 fn strings(c: &mut Criterion) {
     let mut env = Environment::new();
     let text = |len: usize| "evalite ".chars().cycle().take(len).collect::<String>();
@@ -582,6 +624,14 @@ fn strings(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("read", len), &prepared, |b, p| {
             b.iter(|| evaluate(&mut machine, &globals, black_box(p)))
+        });
+
+        group.bench_with_input(BenchmarkId::new("read_ref", len), &prepared, |b, p| {
+            b.iter(|| {
+                let run = machine.load(&p.program, &globals).unwrap();
+                let outcome = run.run_ref().unwrap();
+                outcome.value().string().unwrap().len()
+            })
         });
 
         let words: Vec<[u8; 8]> = text(len)
@@ -993,6 +1043,7 @@ criterion_group!(
     whole_sheet,
     characterize,
     strings,
+    read_ref,
     update,
     editing,
     scale,

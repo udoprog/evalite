@@ -58,7 +58,9 @@ default `max_depth`).
 
 `read/<expr>` evaluates a value read whole against the same value reduced
 to an `Int` by one more instruction, so the difference is roughly what
-reading the result costs.
+reading the result costs. `read_ref/<expr>` runs the same programs with
+`Run::run_ref` and reads only `<expr>` of the result in place (or all of it
+with `.sum` and `.to_value`).
 
 `sheet/*` is a whole character sheet, 108 computed values over one
 environment: `compile` and `from_bytes` of all of them, `evaluate` of all
@@ -72,10 +74,11 @@ once, and 400 small formulas over it, each reading two or three values, a
 quarter of them one entry of the catalog.
 
 `string/*` reads strings of 12, 256 and 4 096 bytes back: `read/N` loads
-and runs a program whose value is one in the store, and `copy/N` and
+and runs a program whose value is one in the store, `read_ref/N` the same
+read in place through `Run::run_ref`, and `copy/N` and
 `utf8/N` time the two halves of reading it on their own, as
-`memory::string` does them: the words copied out into bytes, and the
-bytes checked as UTF-8.
+`memory::copy_string`, the big-endian fallback, does them: the words
+copied out into bytes, and the bytes checked as UTF-8.
 
 `update/*` changes single entries of a 100 000-entry map in a store, 1 000
 updates an iteration: `set_at` a field of an entry, `insert_existing` a

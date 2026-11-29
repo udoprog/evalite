@@ -113,10 +113,82 @@ impl Word {
     }
 }
 
+/// The bytes `words` pack, read in place: on a little-endian target each
+/// word's memory is its [`Word::as_bytes`].
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn packed(words: &[Word]) -> &[u8] {
+    // SAFETY: `Word` is `repr(transparent)` over `u64`, so `words` is
+    // `size_of_val(words)` initialized bytes in one allocation. Any byte is
+    // a valid `u8`, `u8` needs no alignment, and the bytes are borrowed as
+    // long as `words` is, which nothing writes through meanwhile.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), size_of_val(words)) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Word;
     use crate::message::Fault;
+
+    /// `text`'s bytes packed into words, as a store holds a string.
+    fn pack(text: &[u8]) -> Vec<Word> {
+        text.chunks(8)
+            .map(|c| {
+                let mut word = [0; 8];
+                word[..c.len()].copy_from_slice(c);
+                Word::bytes(word)
+            })
+            .collect()
+    }
+
+    #[test]
+    #[cfg(target_endian = "little")]
+    fn packed_bytes_are_each_words_bytes() {
+        let words = [Word::int(0x0807_0605_0403_0201), Word::NONE, Word::int(0)];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.as_bytes()).collect();
+        assert_eq!(super::packed(&words), &bytes[..]);
+        assert_eq!(super::packed(&words[1..2]), &[0xff; 8]);
+        assert!(super::packed(&[]).is_empty());
+    }
+
+    /// A string read in place is the string copied out a word at a time,
+    /// at every length, and faults the same on bytes that are not UTF-8 or
+    /// a length past its words.
+    #[test]
+    fn strings_read_in_place_as_copied() {
+        use crate::memory::{copy_string, packed_str};
+
+        let text = "évalite ✓ ".repeat(20);
+        let mut texts: Vec<Vec<u8>> = (0..=text.len())
+            .filter(|n| text.is_char_boundary(*n))
+            .map(|n| text.as_bytes()[..n].to_vec())
+            .collect();
+        texts.push(vec![0xff; 9]);
+        texts.push(b"ab\xc3".to_vec());
+        texts.push(text.as_bytes()[..2].to_vec());
+
+        for bytes in &texts {
+            let words = pack(bytes);
+
+            for len in [bytes.len(), bytes.len() + 1, words.len() * 8 + 1] {
+                let read = packed_str(&words, len).map(|s| s.into_owned());
+                let copied = copy_string(&words, len);
+                let show = |r: Result<String, _>| r.map_err(|e: crate::RunError| format!("{e:#}"));
+                assert_eq!(show(read), show(copied), "{bytes:?} at {len}");
+            }
+
+            assert_eq!(
+                packed_str(&words, bytes.len()).is_ok(),
+                std::str::from_utf8(bytes).is_ok()
+            );
+        }
+
+        #[cfg(target_endian = "little")]
+        assert!(matches!(
+            packed_str(&pack(b"in place"), 8),
+            Ok(std::borrow::Cow::Borrowed("in place"))
+        ));
+    }
 
     #[test]
     fn ints_round_trip() {

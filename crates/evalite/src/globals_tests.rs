@@ -1933,7 +1933,7 @@ fn value_ref_reads_in_place() {
         .items()
         .map(|t| t.option().unwrap().and_then(|t| t.string()))
         .collect();
-    assert_eq!(tags, [Some("x".to_owned()), None]);
+    assert_eq!(tags, [Some("x".into()), None]);
     assert!(a.field("tags").unwrap().index(2).is_none());
 
     let names: Vec<_> = a.fields().unwrap().map(|(name, _)| name).collect();

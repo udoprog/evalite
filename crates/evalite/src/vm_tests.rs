@@ -3175,3 +3175,130 @@ fn fused_ops_run_as_their_instructions() {
         assert!(kinds.contains(kind), "no program ran {kind}: {kinds:?}");
     }
 }
+
+/// A run's value read in place is the value `run_with` builds: the same
+/// error when the run fails, the same steps but for the reading, and
+/// `to_value` giving the value, or `None` when the fuel left is too little
+/// to read it, as `run_with` fails then.
+#[test]
+fn a_run_read_in_place_is_its_value() {
+    let mut rng = Rng(0x0b5e_55ed);
+    let env = env();
+
+    let sources = [
+        "levels",
+        "grid",
+        "name",
+        "health",
+        "tracks",
+        "specialties",
+        "m",
+        "m.inner",
+        "bonus",
+        "maybe",
+        "[flag, true, false]",
+        "[levels.len(), wits, 3]",
+        "{a: 1, b: flag}",
+        "{a: name, b: levels, c: bonus}",
+        "[name, \"two\", \"\"]",
+        "[health, health]",
+        "[grid, grid, grid]",
+        "label(2)",
+        "[label(1), label(4)]",
+    ];
+
+    let generated = (0..500).map(|_| {
+        let ty = rng.pick(&["Int", "Bool", "Option<Int>", "List<Int>"]);
+        let budget = rng.below(30);
+        generate(&mut rng, ty, budget)
+    });
+
+    for source in sources.into_iter().map(str::to_owned).chain(generated) {
+        let program = compile_with(&source, &env, &Options::new().max_depth(10_000))
+            .unwrap_or_else(|e| panic!("{source:?}: {e}"));
+        let globals = store(&env, &program, &[]);
+        let empty = Globals::new(&env);
+
+        for fuel in (0..40).chain([u64::MAX]) {
+            for globals in [&globals, &empty] {
+                let limits = Limits::new().memory(1 << 12).fuel(fuel);
+                let mut machine = Machine::new(limits);
+                let owned = machine.load(&program, globals).unwrap().run_with(&mut host);
+                let mut machine = Machine::new(limits);
+                let view = machine
+                    .load(&program, globals)
+                    .unwrap()
+                    .run_ref_with(&mut host);
+                let at = format!("{source:?} with {fuel} fuel");
+
+                match (owned, view) {
+                    (Ok(owned), Ok(view)) => {
+                        assert_eq!(
+                            view.value().to_value().as_ref(),
+                            Some(owned.value()),
+                            "{at}"
+                        );
+                        assert!(view.steps() <= owned.steps(), "{at}");
+                        assert_eq!(view.memory(), owned.memory(), "{at}");
+                    }
+                    (Err(owned), Ok(view)) => {
+                        assert_eq!(view.value().to_value(), None, "{at}: {owned:#}");
+                        let reading = owned
+                            .frames()
+                            .iter()
+                            .any(|f| f.message == Message::ReadingResult);
+                        assert!(reading, "{at}: {owned:#}");
+                    }
+                    (Err(owned), Err(view)) => {
+                        assert_eq!(format!("{owned:#}"), format!("{view:#}"), "{at}");
+                    }
+                    (Ok(_), Err(view)) => panic!("{at}: {view:#}"),
+                }
+            }
+        }
+    }
+}
+
+/// A run's value is read where it is, in the store or the machine's
+/// memory, with nothing copied.
+#[test]
+fn a_run_value_reads_in_place() {
+    let env = env();
+    let program = compile("{a: name, b: levels, c: [name, \"built\"], d: bonus}", &env).unwrap();
+    let globals = store(&env, &program, &[]);
+    let mut machine = Machine::default();
+    let outcome = machine.load(&program, &globals).unwrap().run_ref().unwrap();
+    let value = outcome.value();
+
+    let name = value.field("a").and_then(|a| a.string()).unwrap();
+    assert_eq!(Some(&*name), globals.get("name").unwrap().as_str());
+    #[cfg(target_endian = "little")]
+    assert!(matches!(name, std::borrow::Cow::Borrowed(_)));
+
+    let c: Vec<_> = value
+        .field("c")
+        .unwrap()
+        .items()
+        .map(|s| s.string().unwrap())
+        .collect();
+    assert_eq!(c[1], "built");
+    assert_eq!(
+        value.field("b").and_then(|b| b.len()),
+        globals
+            .get("levels")
+            .and_then(|l| l.as_list().map(<[_]>::len))
+    );
+    assert_eq!(
+        value
+            .field("d")
+            .and_then(|d| d.option())
+            .map(|d| d.is_some()),
+        Some(true)
+    );
+    assert!(value.field("e").is_none());
+    assert_eq!(value.as_int(), None);
+    assert_eq!(
+        format!("{value:?}"),
+        format!("{:?}", value.to_value().unwrap())
+    );
+}

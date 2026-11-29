@@ -1675,6 +1675,11 @@ impl Words for Heap {
     fn end(&self) -> usize {
         self.words.len()
     }
+
+    #[inline]
+    fn slice(&self, at: usize, n: usize) -> Option<&[Word]> {
+        self.words.slice(at, n)
+    }
 }
 
 impl Heap {
@@ -2130,6 +2135,10 @@ impl Words for Planned<'_> {
 
     fn end(&self) -> usize {
         self.heap.end()
+    }
+
+    fn slice(&self, at: usize, n: usize) -> Option<&[Word]> {
+        self.heap.slice(at, n)
     }
 }
 

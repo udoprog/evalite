@@ -15,6 +15,7 @@ use crate::op;
 use crate::program::{Constant, HostFunction, Program, Scalar};
 use crate::types::{TypeId, TypeNode, Types};
 use crate::value::Value;
+use crate::view::{RunWords, ValueRef};
 use crate::word::Word;
 
 /// The memory a [`Machine`] has unless [`Limits::memory`] says otherwise,
@@ -187,6 +188,57 @@ impl Outcome {
     /// The most of the machine's memory it used at once, in words; at most
     /// its [`Limits::memory`]. The values it read in the store are not
     /// counted.
+    pub fn memory(&self) -> u64 {
+        self.memory
+    }
+}
+
+/// What a run gave back, read in place: the program's value as a
+/// [`ValueRef`] into the machine's memory and the store, which builds no
+/// [`Value`] for the parts the host does not read. It borrows the machine
+/// until it is dropped.
+///
+/// ```
+/// use evalite::{Environment, Globals, Machine, Type, Value};
+///
+/// let mut env = Environment::new();
+/// env.value("dots", Type::list(Type::int()))?;
+/// let mut globals = Globals::new(&env);
+/// globals.set("dots", &Value::list([Value::int(2), Value::int(3)]))?;
+///
+/// let program = evalite::compile("{total: dots.len(), name: \"Ada\", dots: dots}", &env)?;
+/// let mut machine = Machine::default();
+/// let outcome = machine.load(&program, &globals)?.run_ref()?;
+/// let value = outcome.value();
+/// assert_eq!(value.field("total").and_then(|t| t.as_int()), Some(2));
+/// assert_eq!(value.field("name").and_then(|n| n.string()).as_deref(), Some("Ada"));
+/// let sum: i64 = value.field("dots").ok_or("no dots")?.items().filter_map(|d| d.as_int()).sum();
+/// assert_eq!(sum, 5);
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug)]
+pub struct OutcomeRef<'a> {
+    words: RunWords<'a>,
+    types: &'a Types,
+    at: usize,
+    ty: TypeId,
+    steps: u64,
+    memory: u64,
+}
+
+impl<'a> OutcomeRef<'a> {
+    /// The program's value, of its [`result_type`](Program::result_type).
+    pub fn value(&self) -> ValueRef<'_> {
+        ValueRef::in_run(&self.words, self.types, self.at, self.ty)
+    }
+
+    /// The steps it took, at most the machine's [`Limits::fuel`]. Unlike
+    /// [`Outcome::steps`], none are spent reading the value back.
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// As [`Outcome::memory`].
     pub fn memory(&self) -> u64 {
         self.memory
     }
@@ -439,6 +491,74 @@ impl<'a> Run<'a> {
     /// another type than declared; a failed call's message is the error's
     /// [`source`](std::error::Error::source).
     pub fn run_with(mut self, host: &mut dyn Host) -> Result<Outcome, RunError> {
+        self.execute(host)?;
+
+        let value = self
+            .result()
+            .map_err(|e| e.context(Message::ReadingResult))?;
+
+        Ok(Outcome {
+            value,
+            steps: self.fuel.spent(),
+            memory: self.memory(),
+        })
+    }
+
+    /// Run the program, reading its value in place instead of building a
+    /// [`Value`]: see [`OutcomeRef`].
+    ///
+    /// # Errors
+    ///
+    /// As [`run`](Self::run).
+    pub fn run_ref(self) -> Result<OutcomeRef<'a>, RunError> {
+        self.run_ref_with(&mut NoHost)
+    }
+
+    /// As [`run_ref`](Self::run_ref), calling `host` for the caller's
+    /// functions.
+    ///
+    /// # Errors
+    ///
+    /// As [`run_with`](Self::run_with).
+    pub fn run_ref_with(mut self, host: &mut dyn Host) -> Result<OutcomeRef<'a>, RunError> {
+        self.execute(host)?;
+        let program = self.program;
+
+        if self.sp != program.types.width(program.result) {
+            return Err(fault(Fault::NotOneResult).context(Message::ReadingResult));
+        }
+
+        let steps = self.fuel.spent();
+        let memory = self.memory();
+        let left = self.fuel.left();
+        let Run {
+            store,
+            base,
+            words,
+            stack_base,
+            ..
+        } = self;
+
+        // The machine's words follow the store's, as a run addresses them.
+        if base != store.len() {
+            return Err(fault(Fault::OutsideMemory).context(Message::ReadingResult));
+        }
+
+        Ok(OutcomeRef {
+            words: RunWords::new(store, words, left),
+            types: &program.types,
+            at: stack_base,
+            ty: program.result,
+            steps,
+            memory,
+        })
+    }
+
+    /// Run the program's ops until it ends. It and `step` are inlined
+    /// into both callers, so each has its own loop with `step` in it:
+    /// called once a run, it made `sheet/evaluate` 5–10% slower.
+    #[inline(always)]
+    fn execute(&mut self, host: &mut dyn Host) -> Result<(), RunError> {
         let program = self.program;
         let ops = program.ops();
         let (mut table, mut runs) = (&ops.ops[..], &ops.runs[..]);
@@ -474,17 +594,14 @@ impl<'a> Run<'a> {
             }
         }
 
-        let value = self
-            .result()
-            .map_err(|e| e.context(Message::ReadingResult))?;
+        Ok(())
+    }
 
-        Ok(Outcome {
-            value,
-            steps: self.fuel.spent(),
-            memory: count(self.peak_len.saturating_sub(self.base))
-                .saturating_add(count(self.peak_sp))
-                .saturating_add(u64::from(program.memory().constants)),
-        })
+    /// The most memory the run used at once, in words.
+    fn memory(&self) -> u64 {
+        count(self.peak_len.saturating_sub(self.base))
+            .saturating_add(count(self.peak_sp))
+            .saturating_add(u64::from(self.program.memory().constants))
     }
 
     /// Switch to running the program's instructions one at a time, each
@@ -679,6 +796,7 @@ impl<'a> Run<'a> {
 
     /// Run the op at `pc`, giving the next pc. A fused op that fails in a
     /// later instruction than its first says which in `failed`.
+    #[inline(always)]
     fn step(&mut self, op: op::Op, pc: usize, host: &mut dyn Host) -> Result<usize, RunError> {
         use op::Op as O;
 
@@ -1578,6 +1696,14 @@ impl Words for Run<'_> {
 
     fn end(&self) -> usize {
         self.base.saturating_add(self.words.len())
+    }
+
+    #[inline]
+    fn slice(&self, at: usize, n: usize) -> Option<&[Word]> {
+        match at.checked_sub(self.base) {
+            Some(at) => self.words.slice(at, n),
+            None => self.store.slice(at, n),
+        }
     }
 }
 
