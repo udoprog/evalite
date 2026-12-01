@@ -675,8 +675,8 @@ measured against `evalexpr` and `fasteval` on the same 16 integer variables
 with compile and evaluate timed apart:
 
 - **Evaluation:** 6–18× faster than `evalexpr` and faster than `fasteval`
-  on every expression measured: from 34 ns vs 42 ns on the smallest to
-  46 ns vs 217 ns on the 16-variable sum and 262 ns vs 1.07 µs on the
+  on every expression measured: from 35 ns vs 43 ns on the smallest to
+  47 ns vs 212 ns on the 16-variable sum and 263 ns vs 1.07 µs on the
   64-term formula — while providing static typing, options, records,
   lists, maps and deterministic fuel and memory limits, which `fasteval`
   (`f64`-only) does without.

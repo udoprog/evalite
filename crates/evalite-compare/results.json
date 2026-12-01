@@ -1,8 +1,8 @@
 {
-  "measured_at": "2026-11-29T01:51:03Z",
+  "measured_at": "2026-12-01T20:33:43Z",
   "machine": {
     "cpu": "AMD Ryzen 9 9950X3D 16-Core Processor",
-    "os": "Fedora Linux 45 (Workstation Edition) (kernel 7.3.5-300.fc45.x86_64), x86_64"
+    "os": "Fedora Linux 45 (Workstation Edition) (kernel 7.3.6-300.fc45.x86_64), x86_64"
   },
   "engines": [
     {
@@ -26,20 +26,20 @@
         {
           "engine": "evalite",
           "source": "(strength + brawl) * 2 - armor * 3 + 1",
-          "compile_ns": 1209.9824250988863,
-          "evaluate_ns": 34.07430018349217
+          "compile_ns": 1216.444618023577,
+          "evaluate_ns": 34.819129257289305
         },
         {
           "engine": "evalexpr",
           "source": "(strength + brawl) * 2 - armor * 3 + 1",
-          "compile_ns": 1074.7106617467375,
-          "evaluate_ns": 212.69789327882225
+          "compile_ns": 1119.0907992565055,
+          "evaluate_ns": 211.9050276898734
         },
         {
           "engine": "fasteval",
           "source": "(strength + brawl) * 2 - armor * 3 + 1",
-          "compile_ns": 371.6098360907891,
-          "evaluate_ns": 42.25146923028194
+          "compile_ns": 384.3064647886118,
+          "evaluate_ns": 42.766823577492865
         }
       ]
     },
@@ -50,20 +50,20 @@
         {
           "engine": "evalite",
           "source": "strength + dexterity + stamina + wits + composure + resolve + brawl + athletics + stealth + armor + size + humanity + blood_potency + health + damage + bonus",
-          "compile_ns": 3140.4150615901453,
-          "evaluate_ns": 46.66397152825979
+          "compile_ns": 3106.4926287492926,
+          "evaluate_ns": 47.360355654718944
         },
         {
           "engine": "evalexpr",
           "source": "strength + dexterity + stamina + wits + composure + resolve + brawl + athletics + stealth + armor + size + humanity + blood_potency + health + damage + bonus",
-          "compile_ns": 3536.8953101260167,
-          "evaluate_ns": 689.163252849939
+          "compile_ns": 3576.1298161253253,
+          "evaluate_ns": 837.8328050663023
         },
         {
           "engine": "fasteval",
           "source": "strength + dexterity + stamina + wits + composure + resolve + brawl + athletics + stealth + armor + size + humanity + blood_potency + health + damage + bonus",
-          "compile_ns": 889.9428938852536,
-          "evaluate_ns": 217.6644062100761
+          "compile_ns": 876.9074890144382,
+          "evaluate_ns": 211.60692408661123
         }
       ]
     },
@@ -74,20 +74,20 @@
         {
           "engine": "evalite",
           "source": "Int::min(Int::max(strength + brawl - armor, 0), 5) + Int::max(wits, composure, 1)",
-          "compile_ns": 2306.5880627723545,
-          "evaluate_ns": 48.82025428706034
+          "compile_ns": 2435.496106557377,
+          "evaluate_ns": 49.091690820715925
         },
         {
           "engine": "evalexpr",
           "source": "min(max(strength + brawl - armor, 0), 5) + max(wits, composure, 1)",
-          "compile_ns": 2157.1118834566796,
-          "evaluate_ns": 495.82333993342513
+          "compile_ns": 2162.481806954209,
+          "evaluate_ns": 500.1642766955267
         },
         {
           "engine": "fasteval",
           "source": "min(max(strength + brawl - armor, 0), 5) + max(wits, composure, 1)",
-          "compile_ns": 546.1559790880815,
-          "evaluate_ns": 71.44074022964764
+          "compile_ns": 571.2455841218259,
+          "evaluate_ns": 71.06841986761592
         }
       ]
     },
@@ -98,20 +98,20 @@
         {
           "engine": "evalite",
           "source": "humanity >= 5 && health - damage > 2 || blood_potency == 3 && stealth < 2",
-          "compile_ns": 1753.1193147236208,
-          "evaluate_ns": 35.31429182694799
+          "compile_ns": 1756.895308708279,
+          "evaluate_ns": 35.00671784566282
         },
         {
           "engine": "evalexpr",
           "source": "humanity >= 5 && health - damage > 2 || blood_potency == 3 && stealth < 2",
-          "compile_ns": 1685.842738095238,
-          "evaluate_ns": 279.6252755080218
+          "compile_ns": 1684.018281399236,
+          "evaluate_ns": 283.3409236451041
         },
         {
           "engine": "fasteval",
           "source": "humanity >= 5 && health - damage > 2 || blood_potency == 3 && stealth < 2",
-          "compile_ns": 517.523091632331,
-          "evaluate_ns": 64.76893419092264
+          "compile_ns": 517.9586697423347,
+          "evaluate_ns": 65.02698118185293
         }
       ]
     },
@@ -122,20 +122,20 @@
         {
           "engine": "evalite",
           "source": "strength - dexterity * 2 + stamina * 3 - wits + composure * 2 - resolve * 3 + brawl - athletics * 2 + stealth * 3 - armor + size * 2 - humanity * 3 + blood_potency - health * 2 + damage * 3 - bonus + strength * 2 - dexterity * 3 + stamina - wits * 2 + composure * 3 - resolve + brawl * 2 - athletics * 3 + stealth - armor * 2 + size * 3 - humanity + blood_potency * 2 - health * 3 + damage - bonus * 2 + strength * 3 - dexterity + stamina * 2 - wits * 3 + composure - resolve * 2 + brawl * 3 - athletics + stealth * 2 - armor * 3 + size - humanity * 2 + blood_potency * 3 - health + damage * 2 - bonus * 3 + strength - dexterity * 2 + stamina * 3 - wits + composure * 2 - resolve * 3 + brawl - athletics * 2 + stealth * 3 - armor + size * 2 - humanity * 3 + blood_potency - health * 2 + damage * 3 - bonus",
-          "compile_ns": 15776.059943084092,
-          "evaluate_ns": 262.17647085519684
+          "compile_ns": 15904.964335180057,
+          "evaluate_ns": 262.6663602050093
         },
         {
           "engine": "evalexpr",
           "source": "strength - dexterity * 2 + stamina * 3 - wits + composure * 2 - resolve * 3 + brawl - athletics * 2 + stealth * 3 - armor + size * 2 - humanity * 3 + blood_potency - health * 2 + damage * 3 - bonus + strength * 2 - dexterity * 3 + stamina - wits * 2 + composure * 3 - resolve + brawl * 2 - athletics * 3 + stealth - armor * 2 + size * 3 - humanity + blood_potency * 2 - health * 3 + damage - bonus * 2 + strength * 3 - dexterity + stamina * 2 - wits * 3 + composure - resolve * 2 + brawl * 3 - athletics + stealth * 2 - armor * 3 + size - humanity * 2 + blood_potency * 3 - health + damage * 2 - bonus * 3 + strength - dexterity * 2 + stamina * 3 - wits + composure * 2 - resolve * 3 + brawl - athletics * 2 + stealth * 3 - armor + size * 2 - humanity * 3 + blood_potency - health * 2 + damage * 3 - bonus",
-          "compile_ns": 20689.92418455617,
-          "evaluate_ns": 4679.590298295454
+          "compile_ns": 20856.838061650993,
+          "evaluate_ns": 4274.844060559006
         },
         {
           "engine": "fasteval",
           "source": "strength - dexterity * 2 + stamina * 3 - wits + composure * 2 - resolve * 3 + brawl - athletics * 2 + stealth * 3 - armor + size * 2 - humanity * 3 + blood_potency - health * 2 + damage * 3 - bonus + strength * 2 - dexterity * 3 + stamina - wits * 2 + composure * 3 - resolve + brawl * 2 - athletics * 3 + stealth - armor * 2 + size * 3 - humanity + blood_potency * 2 - health * 3 + damage - bonus * 2 + strength * 3 - dexterity + stamina * 2 - wits * 3 + composure - resolve * 2 + brawl * 3 - athletics + stealth * 2 - armor * 3 + size - humanity * 2 + blood_potency * 3 - health + damage * 2 - bonus * 3 + strength - dexterity * 2 + stamina * 3 - wits + composure * 2 - resolve * 3 + brawl - athletics * 2 + stealth * 3 - armor + size * 2 - humanity * 3 + blood_potency - health * 2 + damage * 3 - bonus",
-          "compile_ns": 7675.634614225437,
-          "evaluate_ns": 1068.8493084903494
+          "compile_ns": 7531.821944636355,
+          "evaluate_ns": 1073.3848749841975
         }
       ]
     }
