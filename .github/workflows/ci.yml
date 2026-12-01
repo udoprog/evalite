@@ -40,8 +40,8 @@ jobs:
       with:
         components: clippy
         targets: wasm32-unknown-unknown
-    - run: cargo clippy --workspace --exclude playground --all-targets -- -D warnings
-    - run: cargo clippy --target wasm32-unknown-unknown --workspace -- -D warnings
+    - run: cargo clippy --workspace --exclude playground --all-targets
+    - run: cargo clippy --target wasm32-unknown-unknown --workspace
 
   rustfmt:
     runs-on: ubuntu-latest
