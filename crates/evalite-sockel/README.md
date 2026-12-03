@@ -45,9 +45,9 @@ which is built with it.
 ## Getting started
 
 Add evalite-sockel beside evalite, yew and sockel. It enables sockel's
-`badge`, `button`, `code-editor`, `disclosure`, `field`, `input`, `layout` and
-`notice` and `property-list` features; mount sockel's stylesheet as for any
-sockel app.
+`badge`, `button`, `code-editor`, `disclosure`, `field`, `input`, `l10n`,
+`layout`, `notice` and `property-list` features; load sockel's Sass with
+[trug] as for any sockel app.
 
 ```sh
 cargo add evalite evalite-sockel
@@ -192,20 +192,14 @@ fn Damage() -> Html {
 ## Styles and pruning
 
 The components write sockel's classes only, so sockel's stylesheet covers
-them. An app that prunes sockel's CSS with
-[`Config::prune`](https://docs.rs/sockel-build/latest/sockel_build/struct.Config.html#method.prune)
-does not see the sockel components this crate renders, so it keeps their
-classes with [`CLASSES`], adding evalite-sockel as a build dependency too
-(`cargo add --build evalite-sockel`):
+them. An app that prunes sockel's CSS with trug's `[style] prune` names
+evalite-sockel in `[style] crates` in its `Trug.toml`, so the sockel
+components this crate renders keep their classes:
 
-```rust
-sockel_build::Config::new()
-    .prune(
-        sockel_build::Usage::new()
-            .source("src/")
-            .foreign(evalite_sockel::CLASSES.iter().copied()),
-    )
-    .compile();
+```toml
+[style]
+prune = true
+crates = ["evalite-sockel"]
 ```
 
 <br>
@@ -222,7 +216,7 @@ let book = Phrasebook::builder()
     .language(Lang::EN_US, "English")
     .catalog(&APP)
     .catalog(&evalite_sockel::L10N)
-    .catalog(&sockel::phrasebookcatalog01::L10N)
+    .catalog(&sockel::l10n::CATALOG)
     .build();
 ```
 
@@ -231,6 +225,7 @@ Label props (`label`) override a message for one use.
 [evalite]: https://docs.rs/evalite/latest/evalite/index.html
 [`ExpressionEditor`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.ExpressionEditor.html
 [sockel]: https://docs.rs/sockel/latest/sockel/index.html
+[trug]: https://github.com/udoprog/trug
 [evalite::Program]: https://docs.rs/evalite/latest/evalite/struct.Program.html
 [`ErrorView`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.ErrorView.html
 [`TypeBadge`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.TypeBadge.html
@@ -241,4 +236,3 @@ Label props (`label`) override a message for one use.
 [`VariablesEditor`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.VariablesEditor.html
 [`L10N`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/static.L10N.html
 [evalite::Type]: https://docs.rs/evalite/latest/evalite/struct.Type.html
-[`CLASSES`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/constant.CLASSES.html

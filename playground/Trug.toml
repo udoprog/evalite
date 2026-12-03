@@ -4,3 +4,9 @@ dist = "dist"
 
 [watch]
 watch = [".", "../crates/evalite/src", "../assets"]
+
+[style]
+classes = "src/style.rs"
+prefix = "playground-"
+crates = ["evalite-sockel"]
+prune = true

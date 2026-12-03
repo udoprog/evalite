@@ -1,0 +1,5 @@
+// sockel's tokens, mixins and rules, loaded first so its CSS comes before
+// the playground's. The playground keeps sockel's defaults; settings go here
+// as `@forward "pkg:sockel" with ($name: value, $omit: (…));`.
+
+@forward "pkg:sockel";

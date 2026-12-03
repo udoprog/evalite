@@ -7,13 +7,9 @@ mod eval;
 mod examples;
 mod share;
 
-/// The playground's own classes (`style/`), from sockel-build.
-mod class {
-    include!(concat!(env!("OUT_DIR"), "/classes.rs"));
-}
-
-/// sockel's CSS, then `style/`'s.
-const STYLESHEET: &str = include_str!(concat!(env!("OUT_DIR"), "/style.css"));
+/// The playground's own classes (`style/`), which `trug build` writes.
+#[path = "style.rs"]
+mod class;
 
 const GITHUB: &str = "https://github.com/udoprog/evalite";
 const DOCS: &str = "https://docs.rs/evalite";
@@ -270,7 +266,6 @@ fn App() -> Html {
 
     html! {
         <OverlayHost>
-            <sockel::Styles css={STYLESHEET} />
             <Stack gap={Gap::Wide} class={sockel::class::WORKSPACE_PAGE}>
                 <Hero />
                 <Playground input={input.clone()} vars_open={vars_open.clone()} />
