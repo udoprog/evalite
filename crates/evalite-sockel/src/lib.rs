@@ -10,7 +10,7 @@
 //! which is built with it.
 //!
 //! - **An expression editor.** [`ExpressionEditor`] is
-//!   [sockel]'s code editor with evalite's
+//!   [sockel](https://docs.rs/sockel)'s code editor with evalite's
 //!   highlighting, every diagnostic underlined and marked in the gutter, and
 //!   completions from your environment (as you type a name, after a `.`, or on
 //!   Ctrl+Space). It compiles as you type, after a short pause, and hands you

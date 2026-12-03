@@ -13,7 +13,7 @@ every mistake as they type and completes the names you declare.
 which is built with it.
 
 - **An expression editor.** [`ExpressionEditor`] is
-  [sockel]'s code editor with evalite's
+  [sockel](https://docs.rs/sockel)'s code editor with evalite's
   highlighting, every diagnostic underlined and marked in the gutter, and
   completions from your environment (as you type a name, after a `.`, or on
   Ctrl+Space). It compiles as you type, after a short pause, and hands you
@@ -222,17 +222,16 @@ let book = Phrasebook::builder()
 
 Label props (`label`) override a message for one use.
 
-[evalite]: https://docs.rs/evalite/latest/evalite/index.html
-[`ExpressionEditor`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.ExpressionEditor.html
-[sockel]: https://docs.rs/sockel/latest/sockel/index.html
-[trug]: https://github.com/udoprog/trug
-[evalite::Program]: https://docs.rs/evalite/latest/evalite/struct.Program.html
 [`ErrorView`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.ErrorView.html
-[`TypeBadge`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.TypeBadge.html
-[`ExpressionPreview`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.ExpressionPreview.html
-[`NamesReference`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.NamesReference.html
+[`ExpressionEditor`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.ExpressionEditor.html
 [`ExpressionField`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.ExpressionField.html
-[`ResultView`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.ResultView.html
-[`VariablesEditor`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.VariablesEditor.html
+[`ExpressionPreview`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.ExpressionPreview.html
 [`L10N`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/static.L10N.html
+[`NamesReference`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.NamesReference.html
+[`ResultView`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.ResultView.html
+[`TypeBadge`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.TypeBadge.html
+[`VariablesEditor`]: https://docs.rs/evalite-sockel/latest/evalite_sockel/struct.VariablesEditor.html
+[evalite]: https://docs.rs/evalite/latest/evalite/index.html
+[evalite::Program]: https://docs.rs/evalite/latest/evalite/struct.Program.html
 [evalite::Type]: https://docs.rs/evalite/latest/evalite/struct.Type.html
+[trug]: https://github.com/udoprog/trug
