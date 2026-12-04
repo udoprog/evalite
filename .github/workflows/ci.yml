@@ -66,5 +66,5 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
       with:
         targets: wasm32-unknown-unknown
-    - run: cargo install --locked --git https://github.com/udoprog/trug trug
+    - uses: udoprog/actions@trug
     - run: trug check -c playground/Trug.toml
