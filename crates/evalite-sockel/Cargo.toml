@@ -19,5 +19,5 @@ workspace = true
 evalite = { version = "0.5.0", path = "../evalite" }
 gloo-timers = "0.4.1"
 phrasebook = { version = "0.2", features = ["yew023"] }
-sockel = { version = "0.11", default-features = false, features = ["badge", "button", "code-editor", "disclosure", "field", "input", "l10n", "layout", "notice", "property-list"] }
+sockel = { version = "0.23", default-features = false, features = ["badge", "button", "code-editor", "disclosure", "field", "input", "l10n", "layout", "notice", "property-list"] }
 yew = "0.23"
