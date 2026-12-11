@@ -1,13 +1,13 @@
 # evalite design
 
-This document describes how evalite works, and the decisions behind it, for
-review. Sections 1 to 9 describe `main` as of Globals 4 (e5e312bd, inserting
-and removing entries). Section 10 is the globals store's plan: decided, and
-built up to Globals 4.
+This document describes how evalite works, and the decisions behind it:
+what was chosen, the alternatives it was weighed against, and why. Sections 1
+to 9 describe the language, the pipeline and the machine. Section 10 is the
+globals store, built in six phases.
 
-Every card that changes the design updates this file in the same commit,
-including each decision taken and the alternatives it was weighed against
-(board rule, 2026-11-27). The crate docs (`crates/evalite/src/lib.rs`) are the
+The document is kept in step with the code: a change to the design updates
+it in the same commit, including each decision taken and the alternatives it
+was weighed against. The crate docs (`crates/evalite/src/lib.rs`) are the
 user-facing reference. This file covers the internals and the reasons for them.
 
 Source files are named relative to `crates/evalite/src/`.
@@ -46,7 +46,7 @@ The invariants every change must keep:
   - no stage does work that grows faster than its input;
   - costs that come from user text, such as name suggestions, are bounded by
     what the host declared.
-- **No panics** in runtime code (`no_panics` policy). The workspace denies
+- **No panics** in runtime code. The workspace denies
   `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `string_slice`
   and `arithmetic_side_effects` in clippy. Runtime code uses `get`,
   `checked_*` and `saturating_*` and returns errors.
@@ -128,7 +128,7 @@ them (`some`, `none` stay legal names). Where an expected type comes from:
   against `List<String>`. Its type must then be exactly `ty`, else
   `expected Option<Int>, found Int` at the expression (3.3).
 
-Not covered (gaps, each a later card if wanted): a path call's arguments
+Not covered (known gaps): a path call's arguments
 (`Option::unwrap_or(x, None)`), a `None` inside a list, map or record that
 is itself a sibling (`[[None], [Some(1)]]`, `[{a: None}, {a: Some(1)}]`, as
 the inner literal is typed by its own parts and the slot's type comes only
@@ -190,10 +190,10 @@ where it is used ``, ending "or give it at least one entry"); where the
 expected type is of another kind, `` `[]` is a list, but an Int is expected
 here ``. The same gaps as `None` apply: `[[[]], [[1]]]` does not check, since
 the innermost `[]` is a sibling only of nothing. `[].len()` is an error: a
-receiver has no expected type. A record with no fields is not given by `{}`
-here; whether `{}` can mean one is left to the record literal card
-(be43c072). Alternatives: keep `[]`/`{}` errors and require an entry
-(the old rule, which leaves no way to write an empty default); a distinct
+receiver has no expected type. A record with no fields is not given by `{}`:
+a record literal has at least one field (record literals, below).
+Alternatives: keep `[]`/`{}` errors and require an entry (the old rule,
+which leaves no way to write an empty default); a distinct
 spelling per kind (`List::new()`), which still needs the type from context
 or an annotation.
 
@@ -305,7 +305,7 @@ written once as `sig::Shape` with one type variable `T`:
 - evalite-sockel's `VariablesEditor` (and so the playground) does not use
   `Value::parse`: a variable's value is an expression, compiled with
   `compile_as` against an empty environment and the declared type, then run
-  once (7e8fbd2e, user's choice) on a machine whose limits follow the parse
+  once on a machine whose limits follow the parse
   `max_len`: a word of memory and four steps per source byte over the
   defaults, so any value the parser accepts runs, and nothing unbounded does. So it is highlighted, its errors are
   underlined in place, it completes `Some(_)`, `None` and record fields from
@@ -315,7 +315,7 @@ written once as `sig::Shape` with one type variable `T`:
   only the type's error shows. Alternative kept for hosts: `Value::parse`,
   which reads the same literal text without a compiler.
 
-**Map literals** (f3b53baf, landed; decided by the user):
+**Map literals:**
 
 - Syntax is `{k: v, ...}`.
 - Keys are literals only: an integer (decimal or hex, optionally negated) or a
@@ -340,8 +340,7 @@ written once as `sig::Shape` with one type variable `T`:
 - Structures get a map node (with a structure `FORMAT` bump), and completion
   offers `{_: _}`.
 
-**Record literals** (be43c072; the user answered that bare-name keys make a
-record):
+**Record literals** (bare-name keys make a record):
 
 - `{boxes: 7, count: [1]}`, whose keys are names, is a record
   `{boxes: Int, count: List<Int>}`, fields sorted by name. Integer or string
@@ -941,9 +940,8 @@ operand, alone and branching) and 2 000 random ones both as they run and one
 instruction at a time, each paid for alone (`op::plain`), at many fuels,
 with the store set and unset. It requires the same value, steps, memory, or
 error and labels, and that every fused op ran. Fusing cuts the dispatches
-of a sheet's typical formula about in half (perf pass B, page
-`perf-pass-b`); folding the instructions into ops and the fused ops of pass
-B2 took `stage/long` a further 1.05 µs → 0.83 µs (page `perf-pass-b2`).
+of a sheet's typical formula about in half; folding the instructions into
+ops, and fusing more of them, took `stage/long` a further 1.05 µs → 0.83 µs.
 
 `step`, which runs an op, is called from one place in the run loop, so it is
 inlined there. A second call site (a fused op's fallback) made it a call and
@@ -1082,13 +1080,12 @@ size, which the host supplies, and by the store's limit.
 
 ## 7. Slots and the store
 
-Globals 1 (da3c369c) gave the `Environment` the layout. Globals 2
-(5885897e) holds the values in a `Globals` store that runs read in place
-(section 10). Globals 3 (8823970e) updates a part of a value in place by
-path. Globals 4 (e5e312bd) inserts and removes the entries of lists and
-maps, which have room to grow. Globals 5 (ae875cb2) reuses freed words
-across sizes and compacts the store, so it takes at most twice the words
-of its values.
+Globals 1 gave the `Environment` the layout. Globals 2 holds the values
+in a `Globals` store that runs read in place (section 10). Globals 3
+updates a part of a value in place by path. Globals 4 inserts and removes
+the entries of lists and maps, which have room to grow. Globals 5 reuses
+freed words across sizes and compacts the store, so it takes at most twice
+the words of its values.
 
 **Slots.** `Environment` keeps `slots: Vec<Slot { name, ty, at }>` in
 declaration order, plus a name-ordered index (`names`) for lookup and for
@@ -1131,8 +1128,9 @@ for records and maps nested in records and maps, so a load of leaf,
 option and flat record globals allocates nothing. `Machine::load` refuses a program its store does
 not accept.
 
-There is no fingerprint fast path (removed in the store hardening card,
-e3868667). A matching fingerprint is no proof of the same layout: FNV-1a 64
+There is no fingerprint fast path: an earlier version accepted a compiled
+program whose fingerprint matched the store's without checking its reads.
+A matching fingerprint is no proof of the same layout: FNV-1a 64
 collisions cost about 2^32 work, and in characterize environments the
 layout comes from user-defined sheet templates, so it is untrusted. A
 collision would let a program read a slot's words as another type. The
@@ -1152,10 +1150,10 @@ exactly one layout. The layout is shared as an `Arc<Layout>`: the
 environment caches it (`Environment::layout`, a `SharedLayout` around a
 `OnceLock`), made by the first store made from it and handed to every
 store after, so all the stores of an unchanged environment, and their
-clones, hold the same layout and id (930cc03f; before it, every store made
-its own, about 40 ns per declared value, and had its own id). Declaring a
-value clears the cache, so a store made after has a new layout and id;
-stores made before keep theirs. A refused declaration changes nothing and
+clones, hold the same layout and id (the alternative, every store making
+its own, cost about 40 ns per declared value, and gave each its own id).
+Declaring a value clears the cache, so a store made after has a new
+layout and id; stores made before keep theirs. A refused declaration changes nothing and
 keeps it; declaring a function keeps it too, as functions are not in a
 store's layout. A clone of the environment shares the cache until either
 declares another value. Nothing writes to a shared layout: a store that
@@ -1463,8 +1461,7 @@ Decoding instructions one musli enum at a time was most of `from_bytes`
 on code-heavy programs. FORMAT 14 took `stage/long/from_bytes` 16.6 →
 11.6 µs (−30%) and `sheet/from_bytes` 150 → 139 µs (−8%). In exchange,
 stored code is about 1.4 times larger, as operands are no longer varints:
-5.5 bytes an instruction on a 370-term sum, against 3.9 (card c0dfc19b,
-page `perf-pass-b4`).
+5.5 bytes an instruction on a 370-term sum, against 3.9.
 
 `from_bytes`:
 
@@ -1683,7 +1680,7 @@ literal's field), a type before `::` (but not `::<`), and `Some`/`None`
 otherwise a keyword, so `None` in `None::<Int>` is one. Names inside the
 `::<..>` annotation are types. It is linear.
 
-### 9.3 References (`references.rs`, landed in 5554ba4, b128c319)
+### 9.3 References (`references.rs`)
 
 `evalite::references(source, &env, &options)` and
 `Structure::references(&env, &options)` list every name an expression uses,
@@ -1712,7 +1709,7 @@ with the path it reads, in source order:
     (`locate_nodes`). It is one linear pass.
   - When nothing is recorded, compile carries only an extra `None` per value.
 
-Decisions (user, 2026-11-27, on b128c319; shape by the lead on landing):
+Decisions:
 
 | Question | Picked | Alternatives |
 |---|---|---|
@@ -1725,7 +1722,7 @@ Decisions (user, 2026-11-27, on b128c319; shape by the lead on landing):
 Not exposed: whether a key literal was written in hex. Phase 2 reads it from
 the span text or the `Hex` node.
 
-### 9.4 Rewrite (`rewrite.rs`, 2a7885af)
+### 9.4 Rewrite (`rewrite.rs`)
 
 `evalite::rewrite(source, &env, &rewrite, &options) -> (String, usize)` and
 `Structure::rewrite(&env, &rewrite, &options) -> usize` replace one path with
@@ -1762,7 +1759,7 @@ many references were rewritten:
   name, the source failing to compile, and the result failing the check.
   `{:#}` and `source()` give the compile errors.
 
-Decisions (lead, 2026-11-27, recommended options):
+Decisions:
 
 | Question | Picked | Alternatives |
 |---|---|---|
@@ -1776,8 +1773,8 @@ Decisions (lead, 2026-11-27, recommended options):
 
 ## 10. The globals store
 
-Decided by the lead on 2026-11-27 with its recommended options. The user
-approved the direction and reviews the decisions here. Globals 1 is built
+The store was built in six phases (10.3), each taking the decisions of
+10.4 and recording those it met along the way. Globals 1 is built
 (section 7): environment-owned slots, the fingerprint, and the read
 compatibility check. Globals 2 is built (sections 6.1 and 7): the store,
 `set`/`get`, set flags, the store limit, runs reading the store in place,
@@ -1785,8 +1782,8 @@ and `Run::bind` removed. Globals 3 is built (section 7): `set_at`/`get_at`
 by path. Globals 4 is built (sections 5 and 7): capacity, growth and
 shrinking, `insert`/`push`/`remove`. Globals 5 is built (section 7):
 reuse across sizes, compaction, `stats()`. Globals 6 is built (sections 8
-and 10.2): `to_bytes`/`from_bytes` of values and `migrate`. Breaking changes
-are allowed (board rule, 2026-11-27).
+and 10.2): `to_bytes`/`from_bytes` of values and `migrate`. Each phase
+was free to make breaking changes to the API and the stored formats.
 
 ### 10.1 Why
 
@@ -1877,20 +1874,19 @@ Store memory:
 
 ### 10.3 Phases
 
-| Card | Phase | Changes |
-|---|---|---|
-| da3c369c | Globals 1 (built) | Environment-owned slots, layout fingerprint, stored `FORMAT` bump recording the fingerprint and read slots. Transitional: `Run::bind` remains and writes into the slot layout. The verifier checks every global read against the recorded (slot, type). |
-| 5885897e | Globals 2 (built) | `Globals` store with `set`/`get`, set flags, a word limit, runs reading the store read-only, `Run::bind` removed. Updates cli, compare, sockel, playground, benches (a one-store, many-formulas bench modelled on characterize) and docs. |
-| 8823970e | Globals 3 (built) | `set_at`/`get_at` by path, reusing the references path type. Literal steps only, existing keys and indexes only. O(path + new value), plus O(log n) per map step. |
-| e5e312bd | Globals 4 (built) | Capacity, growth and shrink. Map `insert`/`remove` (binary search plus a `copy_within` shift). List `push`/`insert`/`remove`. Bench: 1 000 single-entry updates on a 100 000-entry map versus a whole-map set. |
-| ae875cb2 | Globals 5 (built) | Best-fit reuse of freed blocks, compaction at more than half free, `stats()` (live, spare, free, heap). |
-| fbaa6f18 | Globals 6 (built) | `to_bytes`/`from_bytes` of values, `migrate` between layouts. |
+| Phase | Changes |
+|---|---|
+| Globals 1 (built) | Environment-owned slots, layout fingerprint, stored `FORMAT` bump recording the fingerprint and read slots. Transitional: `Run::bind` remains and writes into the slot layout. The verifier checks every global read against the recorded (slot, type). |
+| Globals 2 (built) | `Globals` store with `set`/`get`, set flags, a word limit, runs reading the store read-only, `Run::bind` removed. Updates cli, compare, sockel, playground, benches (a one-store, many-formulas bench modelled on characterize) and docs. |
+| Globals 3 (built) | `set_at`/`get_at` by path, reusing the references path type. Literal steps only, existing keys and indexes only. O(path + new value), plus O(log n) per map step. |
+| Globals 4 (built) | Capacity, growth and shrink. Map `insert`/`remove` (binary search plus a `copy_within` shift). List `push`/`insert`/`remove`. Bench: 1 000 single-entry updates on a 100 000-entry map versus a whole-map set. |
+| Globals 5 (built) | Best-fit reuse of freed blocks, compaction at more than half free, `stats()` (live, spare, free, heap). |
+| Globals 6 (built) | `to_bytes`/`from_bytes` of values, `migrate` between layouts. |
 
-They wait on each other in order. Globals 1 waited on this document, map
-literals (f3b53baf) and references (b128c319), which all touch
-`check.rs`/`program.rs`.
+Each phase built on the one before. Globals 1 came after this document, map
+literals and references, which all touch `check.rs`/`program.rs`.
 
-### 10.4 Decisions (lead, 2026-11-27)
+### 10.4 Decisions
 
 | # | Question | Picked | Alternatives and why not |
 |---|---|---|---|
@@ -1911,58 +1907,53 @@ literals (f3b53baf) and references (b128c319), which all touch
 | 15 | Persistence | Values, re-verified on load, rebuilt densely | Raw words (fast, but it ties bytes to the in-memory layout and needs a word-level verifier). |
 | 16 | Migration | Carry over by name with equal type. Record fields by name. A new field without a value leaves the global unset, reported | Refuse the whole store on any change (hostile to evolving sheets). Implicit defaults. |
 
-**Taken while building Globals 2** (worker, 2026-11-27, within the card's
-decisions):
+**Taken while building Globals 2**, within the decisions above:
 
 | Question | Picked | Alternatives and why not |
 |---|---|---|
-| Where the store meets the run | `Machine::load(&program, &globals)`, the run borrowing the store | `run.run_with(&globals, host)` as the card sketched: load could not refuse a program of another layout, and every run entry point would take the store. |
+| Where the store meets the run | `Machine::load(&program, &globals)`, the run borrowing the store | `run.run_with(&globals, host)` as first planned: load could not refuse a program of another layout, and every run entry point would take the store. |
 | When an unset global fails | When `Instr::Global` reads it, as an error of the instruction | Checking every read global before the run: refuses a run that would not read it (`a && b`). |
 | Set errors | `GlobalsError`, opaque, its frames shown against the store's names when made | `RunError`: its names resolve against a program, which a caller setting a value does not have, and another program's ids would name the wrong values. |
 | "Simple free" | Exact-size free lists, reused by the next block of that size; the limit checked by matching the new value's block sizes against free and old blocks before changing anything | Bump only (a store replacing values grows until its limit); freeing only a block at the heap's end (order-dependent); checking the limit without reuse (a same-size replace fails at the limit). |
 | What the store limit counts | The heap, freed blocks included; not the slots, which the environment bounds | Slots too: the limit would depend on how many values are declared. |
 | `Memory::globals` | Removed, `FORMAT` 7 | Kept: it counted the slots as machine memory, which they no longer are. |
-| The fingerprint fast path | Only for programs compiled here; a decoded program is checked read by read. **Superseded** (e3868667): no fast path at all, every program is checked read by read | For every program: stored bytes may keep the fingerprint and tamper the types, which reads a slot as another type (a fault). A compiled program's fingerprint can collide too, from an untrusted layout. |
+| The fingerprint fast path | Only for programs compiled here; a decoded program is checked read by read. **Superseded** (section 7): no fast path at all, every program is checked read by read | For every program: stored bytes may keep the fingerprint and tamper the types, which reads a slot as another type (a fault). A compiled program's fingerprint can collide too, from an untrusted layout. |
 
-**Taken while building Globals 3** (worker, 2026-11-27, within the card's
-decisions):
+**Taken while building Globals 3**, within the decisions above:
 
 | Question | Picked | Alternatives and why not |
 |---|---|---|
 | Options along a path | Stepped through when present, as references continue through `!` (9.3); an absent one is `NoneOnPath` | Refusing any path through an option: `Path` has no unwrap step, so a field of an `Option<record>` could not be set but by replacing the whole option. |
 | A path without steps | `set`/`get` of the value, unset or not | An error: a host building paths would special-case the root. |
 | Steps into an unset value | `NotSet`, an error | Treating it as a missing part: the cause is the value, not the step. |
-| Cost | O(path + old part + new part), plus a binary search per key | O(path + new part) as the card sketched: freeing the old part's blocks needs its blocks, found by walking it. Replacing an `Int` in a 100 000-entry map is still O(log n). |
+| Cost | O(path + old part + new part), plus a binary search per key | O(path + new part) as first planned: freeing the old part's blocks needs its blocks, found by walking it. Replacing an `Int` in a 100 000-entry map is still O(log n). |
 | How the error names the path | `while setting <path>` from `Path`'s `Display`, plus `at <prefix>` for a step error and `at <full path>` for a mismatch inside the value | Only `Seg`s: a failing step (a field the record lacks) has no `Seg`. |
 | Key lookup | `memory::find_key` over `Words`, comparing a string's words with the key's bytes | Writing the key into the store to reuse the machine's `find_key`: it charges fuel and needs scratch memory. |
 
-**Taken while building Globals 4** (worker, 2026-11-27, within the card's
-decisions):
+**Taken while building Globals 4**, within the decisions above:
 
 | Question | Picked | Alternatives and why not |
 |---|---|---|
-| The shape of `insert`/`remove` | One `insert(&path, &value)` and one `remove(&path)` for lists and maps, the path ending with the index or key; `push(&path_to_list, &value)`; `remove` gives the removed value | `insert(path_to_map, key, &value)` as the card sketched, with list versions beside it: two names for each operation, and a key passed apart from the path `set_at` already takes it in. |
+| The shape of `insert`/`remove` | One `insert(&path, &value)` and one `remove(&path)` for lists and maps, the path ending with the index or key; `push(&path_to_list, &value)`; `remove` gives the removed value | `insert(path_to_map, key, &value)` as first planned, with list versions beside it: two names for each operation, and a key passed apart from the path `set_at` already takes it in. |
 | The room a `set` gives | Exactly the entries it writes, plus the header | At least 4, or a power of two: a set value of small lists (a map of records holding lists) would take up to four times its words, for growth most never have. Growth doubles from there. |
 | An empty list or map | No block and no header; the first entry takes a block of 4 | A header-only block: a word for each empty list, and a capacity that says nothing. |
-| How a shrink halves | In place: rewrite the header, free the block's second half | Moving to a new block of half the room, as the card sketched: it copies the entries and needs free words, so a remove could fail at the limit. |
+| How a shrink halves | In place: rewrite the header, free the block's second half | Moving to a new block of half the room, as first planned: it copies the entries and needs free words, so a remove could fail at the limit. |
 | Where a grown block comes from | A new block, taken from the free lists or by bump, before the old one is freed | Growing in place when the block ends the heap: faster for the last list written, but a second path for little gain before Globals 5's compaction. |
 | A missing key or index on `remove` | `NoSuchKey`/`IndexOutOfRange`, as `set_at` | Ignoring it (`Option`): a host removing what is not there has a stale view. |
 | A path through an option to the list or map | Stepped through when present, as `set_at`'s steps are | Refusing it: `Path` has no unwrap step, so a list in an `Option` could not be pushed onto. |
 
-**Taken while building Globals 5** (worker, 2026-11-27, within the card's
-decisions):
+**Taken while building Globals 5**, within the decisions above:
 
 | Question | Picked | Alternatives and why not |
 |---|---|---|
-| Size classes | A free list per exact size, a block taken from the smallest size that holds it (best fit, a `BTreeMap` range), the rest freed again | Power-of-two classes as the card sketched: a class holds blocks smaller than some requests in it, so a request either searches its class or is rounded up to the next one (up to twice the words, or a same-shaped replace no longer reusing its own blocks). A map keyed by size finds the best fit in a log. |
+| Size classes | A free list per exact size, a block taken from the smallest size that holds it (best fit, a `BTreeMap` range), the rest freed again | Power-of-two classes as first planned: a class holds blocks smaller than some requests in it, so a request either searches its class or is rounded up to the next one (up to twice the words, or a same-shaped replace no longer reusing its own blocks). A map keyed by size finds the best fit in a log. |
 | How the limit is checked | The allocation itself, planned and logged before any word is written, undone when it does not fit | An estimate of it, as Globals 2's exact-size count was: with splitting, what fits depends on the order blocks are taken, and an estimate below it would fail mid-write, a fault. |
 | When to compact | After an update that leaves more than half the heap free | When an operation hits the limit: it would move the values of an operation that then fails, and needs the path found again. |
 | Compacting lists and maps | Keep their room | Trimming it to their length: the next insert would move them again. |
 | Shrinking | In place, as Globals 4 does | Moving to a fresh block of half the room: it takes words, so a remove could fail at the limit; best fit and compaction take the freed tail again. |
 | `stats()` | `live`, `spare`, `free` and `heap` words, by walking the values | Counters kept as values change: a walk is a check that no block is lost, which the tests use. |
 
-**Taken while building Globals 6** (worker, 2026-11-27, within the card's
-decisions):
+**Taken while building Globals 6**, within the decisions above:
 
 | Question | Picked | Alternatives and why not |
 |---|---|---|
@@ -1973,27 +1964,26 @@ decisions):
 | The read store's limit | `DEFAULT_GLOBALS`, or `from_bytes_with_limit`; never from the bytes | Stored in the bytes: hostile bytes would pick their own limit. |
 | When a record gains a field | Type level: the value is dropped whatever it holds, even when no record of the type is in it (an absent option, an empty list) | Value level, carrying values with no such record: whether a value survives would depend on what it holds now. |
 | Which reason wins | A changed part type (`Retyped`, both whole types) over a new field (`NewField`, the record type and the field) | The first found: the order would depend on the walk. |
-| Filling a new field | The caller, from the old value `Dropped` gives back, with `set` | A default per field or a fill callback: implicit defaults were refused (decision 16), and a callback is API this card does not need. |
+| Filling a new field | The caller, from the old value `Dropped` gives back, with `set` | A default per field or a fill callback: implicit defaults were refused for migration (decision 16, Migration, above), and a callback is more API for what `set` already does. |
 | The migrated store | Built densely in the new layout, with the old store's limit | The new environment's default limit: a store that fit would no longer fit. |
 | Errors | `GlobalsError`, `{:#}` ending `while reading stored values` | `StoreError` as programs: errors setting a value name the store's values, which only `GlobalsError` resolves. |
 
 ### 10.5 Questions raised while writing this
 
-The lead decided each of these on 2026-11-27, taking the recommended option
-(board rule). The phase cards carry the decisions.
+Each was settled with the option marked *Chosen*.
 
 - **Decided:** A, one address space split at a boundary (Globals 2). B,
   refuse redeclaring, with an ordered slot list in `Environment` (Globals 1).
   C, accept on a fingerprint match, or else when every read (name, slot,
   type) matches (Globals 1); the fingerprint match was later dropped as
-  grounds to accept (e3868667, section 7). D, append-only environments, with removal as a
-  new layout plus `migrate` (Globals 1/6). B and C are built (section 7):
+  grounds to accept (section 7). D, append-only environments, with removal
+  as a new layout plus `migrate` (Globals 1/6). B and C are built (section 7):
   `DeclareKind::Redeclared`, and `Environment::accepts`.
 
 - **A. Two memories in one run (Globals 2).** Today `Instr::Global` and every
   reference address one `words` slice. With a separate read-only store and
   scratch memory, a reference word must say which memory it points into.
-  - *Recommended:* one address space split at a boundary. Store words take
+  - *Chosen:* one address space split at a boundary. Store words take
     addresses `[0, store_len)` and scratch words follow. Reads dispatch on
     the address, and writes only ever go to scratch. This needs no change to
     the word layout, and the verifier's guarantees carry over.
@@ -2005,14 +1995,14 @@ The lead decided each of these on 2026-11-27, taking the recommended option
   *replaces* an existing name's type. Also, `Environment.values` is a
   `BTreeMap` (name order), so it has no declaration order to assign slots by.
   Globals 1 must add an ordered slot list and decide redeclaration.
-  - *Recommended:* refuse redeclaring with a new `DeclareError` kind, since
+  - *Chosen:* refuse redeclaring with a new `DeclareError` kind, since
     slots never move.
   - *Alternative:* allow replacing only with an equal type.
 - **C. Fingerprint versus read slots (Globals 1).** A whole-layout
   fingerprint makes appending any global invalidate every stored program,
   even ones that don't read it. Programs also record their read
   (name, slot, type).
-  - *Recommended:* accept a program when its fingerprint matches (the fast
+  - *Chosen:* accept a program when its fingerprint matches (the fast
     path), or else when each read (name, slot, type) matches the store. Slots
     never move, so appending stays compatible.
   - *Alternative:* the strict fingerprint as decided, simpler but forcing
@@ -2020,5 +2010,5 @@ The lead decided each of these on 2026-11-27, taking the recommended option
 - **D. Removed globals (Globals 1/6).** "Slots never move" means removing a
   global from an environment leaves a hole, or builds a new environment
   (a new layout, migrated with `migrate`).
-  - *Recommended:* environments are append-only. Removal is a new layout plus
+  - *Chosen:* environments are append-only. Removal is a new layout plus
     `migrate`.

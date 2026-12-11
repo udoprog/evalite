@@ -117,7 +117,7 @@ valgrind --tool=callgrind --callgrind-out-file=/tmp/evalite.cg \
 callgrind_annotate --inclusive=yes /tmp/evalite.cg | head -60
 ```
 
-## Where the time went (2026-11-26, `86ce38ce`)
+## Where the time went (2026-11-26)
 
 On a Ryzen 9 9950X3D with rustc 1.100.0, `sheet/evaluate` took about
 125 µs for 108 values, `sheet/compile` 460 µs and `sheet/from_bytes`
@@ -129,7 +129,7 @@ The run loop costs about 5 ns an instruction (`stage/long`). Calling
 `Program::globals()` for every evaluation (`sheet/evaluate_lookup`)
 nearly doubles the time, since it builds each `Type` again.
 
-## The globals store (2026-11-27, Globals 2, 5885897e)
+## The globals store (2026-11-27, Globals 2)
 
 Against `main` at `2e27ac8`, back to back, `--warm-up-time 1
 --measurement-time 3`. `characterize/evaluate` on `main` was the same
