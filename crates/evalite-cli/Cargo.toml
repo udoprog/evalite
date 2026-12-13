@@ -15,6 +15,7 @@ categories = ["command-line-utilities"]
 [[bin]]
 name = "evalite"
 path = "src/main.rs"
+doc = false
 
 [lints]
 workspace = true
