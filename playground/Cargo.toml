@@ -9,7 +9,7 @@ publish = false
 workspace = true
 
 [dependencies]
-evalite = { version = "0.5.1", path = "../crates/evalite" }
+evalite = { version = "0.5.2", path = "../crates/evalite" }
 evalite-sockel = { version = "0.7.1", path = "../crates/evalite-sockel" }
 gloo-timers = { version = "0.4.1", features = ["futures"] }
 serde = { version = "1.0.229", features = ["derive"] }
