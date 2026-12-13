@@ -1,1 +1,4 @@
 wordmark = { alt = "evalite", src = "https://raw.githubusercontent.com/{{package.repo}}/main/assets/wordmark.svg", height = "64" }
+
+[[version_group]]
+crates = ["evalite", "evalite-cli"]
