@@ -211,13 +211,13 @@
 //! The words are messages in [`L10N`], with every id under the `evalite-`
 //! prefix, read through the app's `ContextProvider<Phrases>`. An app adds the
 //! catalog after its own, so its own `evalite-*` messages win. sockel's own
-//! words come from phrasebook's `sockel024` feature: its catalog beside
+//! words come from phrasebook's `sockel026` feature: its catalog beside
 //! evalite's, and `Provide` inside the `ContextProvider<Phrases>`:
 //!
 //! ```
 //! # use phrasebook::{Catalog, Lang, Phrasebook};
 //! # static APP: Catalog = Catalog::new("app", &[]);
-//! static SOCKEL: Catalog = phrasebook::sockel024::catalog!(sockel::l10n::SOURCES);
+//! static SOCKEL: Catalog = phrasebook::sockel026::catalog!(sockel::l10n::SOURCES);
 //!
 //! let book = Phrasebook::builder()
 //!     .language(Lang::EN_US, "English")

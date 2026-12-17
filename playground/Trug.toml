@@ -11,9 +11,8 @@ prefix = "playground-"
 crates = ["evalite-sockel"]
 prune = true
 
-# The playground has no icons of its own; trug-icons reads `icons/` regardless.
 [[module]]
 package = "trug-icons"
-version = "0.2.0"
-read = ["icons/*.svg", "pkg:sockel/brands/github/*.svg"]
-config = { sets = { "sockel:github" = ["GitHub_Invertocat_Black", "GitHub_Invertocat_White"] } }
+version = "0.2.2"
+read = ["pkg:sockel/brands/github/*.svg"]
+config = { sets = { "sockel:github" = ["github-invertocat-black", "github-invertocat-white"] } }
