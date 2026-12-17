@@ -29,8 +29,8 @@ use gloo_timers::callback::Timeout;
 use yew::prelude::*;
 
 use sockel::{
-    Align, Button, ButtonSize, ButtonVariant, Card, Cluster, Disclosure, Field, Gap, OverlayHost,
-    SectionHead, Stack, Stepper, TabItem, Table, TableCell, TableRow, Tabs,
+    Align, BrandLogo, Button, ButtonSize, ButtonVariant, Card, Cluster, Disclosure, Field, Gap,
+    OverlayHost, SectionHead, Stack, Stepper, TabItem, Table, TableCell, TableRow, Tabs,
 };
 
 use crate::bench::Stage;
@@ -274,7 +274,7 @@ fn App() -> Html {
                 <footer>
                     <Cluster gap={Gap::Loose}>
                         <span class={class::MUTED}>{ "evalite is MIT or Apache-2.0" }</span>
-                        <a href={GITHUB}>{ "GitHub" }</a>
+                        <a href={GITHUB} class={class::LOGO_LINK}>{ github_logo() }{ "GitHub" }</a>
                         <a href={DOCS}>{ "Documentation" }</a>
                         <a href={CRATES}>{ "crates.io" }</a>
                         <Button variant={ButtonVariant::Quiet} size={ButtonSize::Small} onclick={on_theme}>
@@ -284,6 +284,16 @@ fn App() -> Html {
                 </footer>
             </Stack>
         </OverlayHost>
+    }
+}
+
+/// GitHub's logo, beside a label that already says GitHub.
+fn github_logo() -> Html {
+    html! {
+        <BrandLogo
+            src={class::Icon::GitHubInvertocatBlack.url()}
+            dark={class::Icon::GitHubInvertocatWhite.url()}
+            alt="" />
     }
 }
 
@@ -314,7 +324,7 @@ fn Hero() -> Html {
                     <code class={classes!(class::CODE, class::INSTALL)}>{ INSTALL }</code>
                     <Button variant={ButtonVariant::Quiet} onclick={on_copy}>{ if *copied { "Copied" } else { "Copy" } }</Button>
                     <Button variant={ButtonVariant::Primary} href={DOCS}>{ "Read the docs" }</Button>
-                    <Button variant={ButtonVariant::Ghost} href={GITHUB}>{ "GitHub" }</Button>
+                    <Button variant={ButtonVariant::Ghost} href={GITHUB} icon={github_logo()}>{ "GitHub" }</Button>
                 </Cluster>
             </Stack>
         </header>

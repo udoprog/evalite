@@ -18,6 +18,9 @@ workspace = true
 [dependencies]
 evalite = { version = "0.5.2", path = "../evalite" }
 gloo-timers = "0.4.1"
-phrasebook = { version = "0.2", features = ["yew023"] }
-sockel = { version = "0.23", default-features = false, features = ["badge", "button", "code-editor", "disclosure", "field", "input", "l10n", "layout", "notice", "property-list"] }
+phrasebook = { version = "0.3", features = ["yew023"] }
+sockel = { version = "0.24.9", default-features = false, features = ["badge", "button", "code-editor", "disclosure", "field", "input", "l10n", "layout", "notice", "property-list"] }
 yew = "0.23"
+
+[dev-dependencies]
+phrasebook = { version = "0.3", features = ["sockel024"] }

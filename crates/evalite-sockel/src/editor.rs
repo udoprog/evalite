@@ -313,19 +313,11 @@ fn completions(
                 (None, None) => kind.to_string(),
             };
 
-            Completion {
-                label: offer.label.clone().into(),
-                detail: Some(detail.into()),
-                text,
-                select,
-            }
+            Completion::new(offer.label.clone(), text, select).detail(detail)
         })
         .collect();
 
-    Some(Completions {
-        start: byte_of(&ask.text, at.start),
-        items,
-    })
+    Some(Completions::new(byte_of(&ask.text, at.start), items))
 }
 
 fn kind_id(kind: CompletionKind) -> &'static str {

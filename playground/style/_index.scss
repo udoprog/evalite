@@ -111,6 +111,13 @@ a {
     color: var(--accent);
 }
 
+// A link led by a logo, such as GitHub's: the label keeps the link's underline.
+.playground-logo-link {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+}
+
 // The hero's headline, larger than any page title.
 .playground-display {
     margin: 0;
